@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=My Product
+Comment=A zettlr-lite application
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/zettlr-lite.exe %u
+Terminal=false
+Type=Application
+Icon=zettlr-lite.exe
+Categories=Utility;
+StartupWMClass=zettlr-lite.exe
+
+ 
