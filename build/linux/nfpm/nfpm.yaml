@@ -3,26 +3,26 @@
 #
 # The lines below are called `modelines`. See `:help modeline`
 
-name: "zettlr-lite.exe"
+name: "bergamot"
 arch: ${GOARCH}
 platform: "linux"
 version: "0.1.0"
 section: "default"
 priority: "extra"
-maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
-description: "A zettlr-lite application"
-vendor: "My Company"
-homepage: "https://wails.io"
+maintainer: "Bergamot <noreply@github.com>"
+description: "Lightweight WYSIWYG Markdown and Zettelkasten editor"
+vendor: "Bergamot"
+homepage: "https://github.com/bnuprst/Bergamot"
 license: "MIT"
 release: "1"
 
 contents:
-  - src: "./bin/zettlr-lite.exe"
-    dst: "/usr/local/bin/zettlr-lite.exe"
+  - src: "./bin/bergamot"
+    dst: "/usr/local/bin/bergamot"
   - src: "./build/appicon.png"
-    dst: "/usr/share/icons/hicolor/128x128/apps/zettlr-lite.exe.png"
-  - src: "./build/linux/zettlr-lite.exe.desktop"
-    dst: "/usr/share/applications/zettlr-lite.exe.desktop"
+    dst: "/usr/share/icons/hicolor/128x128/apps/bergamot.png"
+  - src: "./build/linux/bergamot.desktop"
+    dst: "/usr/share/applications/bergamot.desktop"
 
 # Default dependencies for the GTK4 + WebKitGTK 6.0 stack (Ubuntu 24.04+ / Debian 13+)
 depends:

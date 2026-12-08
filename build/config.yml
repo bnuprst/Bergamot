@@ -8,10 +8,10 @@ info:
   companyName: "Bergamot" # The name of the company
   productName: "Bergamot" # The name of the application
   productIdentifier: "app.bergamot.editor" # The unique product identifier
-  description: "Lightweight WYSIWYG Markdown & Zettelkasten editor" # The application description
-  copyright: "(c) 2025, My Company" # Copyright text
-  comments: "Some Product Comments" # Comments
-  version: "0.0.1" # The application version
+  description: "Lightweight WYSIWYG Markdown and Zettelkasten editor" # The application description
+  copyright: "© 2026 Bergamot" # Copyright text
+  comments: "Lightweight WYSIWYG Markdown and Zettelkasten editor" # Comments
+  version: "0.1.0" # The application version
   # cfBundleIconName: "appicon" # The macOS icon name in Assets.car icon bundles (optional)
   #                               # Should match the name of your .icon file without the extension
   #                               # If not set and Assets.car exists, defaults to "appicon"

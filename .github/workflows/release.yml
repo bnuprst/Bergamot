@@ -1,0 +1,402 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to build (without leading v, e.g. 0.1.0)'
+        required: false
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  WAILS_VERSION: v3.1.0
+
+jobs:
+  test:
+    name: Validate & Test
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      numeric_version: ${{ steps.version.outputs.numeric_version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${INPUT_VERSION:-0.1.0}"
+            VER="${VER#v}"
+          fi
+          if [[ ! "${VER}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+            echo "::error::Invalid version '${VER}'. Expected semantic version like 0.1.0 or 0.2.0-rc.1."
+            exit 1
+          fi
+          NUMERIC_VER="${BASH_REMATCH[1]}"
+          PRERELEASE="false"
+          if [[ -n "${BASH_REMATCH[2]}" ]]; then
+            PRERELEASE="true"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "numeric_version=${NUMERIC_VER}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Linux GTK4 & WebKitGTK 6.0 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config build-essential
+
+      - name: Install, test, and build frontend
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend test
+          npm --prefix frontend run build
+
+      - name: Run Go tests
+        run: go test -v ./...
+
+  build-windows:
+    name: Build Windows
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Wails v3 CLI
+        shell: pwsh
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
+
+      - name: Ensure NSIS is available
+        shell: pwsh
+        run: |
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          if (Test-Path "$nsisDir\makensis.exe") {
+            $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append
+          } elseif (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            if (Test-Path "$nsisDir\makensis.exe") {
+              $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Append
+            }
+          }
+
+      - name: Stamp release version
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.test.outputs.numeric_version }}"
+          $cfg = Get-Content build/config.yml -Raw
+          $cfg = $cfg -replace '(?m)^(\s*version:\s*)"[^"]*"', "`$1`"$ver`""
+          Set-Content build/config.yml $cfg -NoNewline
+          wails3 task common:update:build-assets
+
+      - name: Build Windows amd64 portable & NSIS installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          wails3 task windows:create:nsis:installer ARCH=amd64
+          Compress-Archive -Path bin/bergamot.exe -DestinationPath dist/bergamot-windows-amd64.zip -Force
+          Copy-Item bin/bergamot-amd64-installer.exe dist/bergamot-windows-amd64-installer.exe
+
+      - name: Build Windows arm64 portable & NSIS installer
+        shell: pwsh
+        run: |
+          Remove-Item bin/bergamot.exe -ErrorAction SilentlyContinue
+          wails3 task windows:create:nsis:installer ARCH=arm64
+          Compress-Archive -Path bin/bergamot.exe -DestinationPath dist/bergamot-windows-arm64.zip -Force
+          Copy-Item bin/bergamot-arm64-installer.exe dist/bergamot-windows-arm64-installer.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  build-macos:
+    name: Build macOS
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Wails v3 CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
+
+      - name: Stamp release version
+        run: |
+          VER="${{ needs.test.outputs.numeric_version }}"
+          sed -i '' -E "s|^([[:space:]]*version:[[:space:]]*)\"[^\"]*\"|\1\"${VER}\"|" build/config.yml
+          wails3 task common:update:build-assets
+
+      - name: Build macOS universal app, zip, and dmg
+        run: |
+          mkdir -p dist
+          wails3 task darwin:package:universal
+          ditto -c -k --sequesterRsrc --keepParent bin/bergamot.app dist/bergamot-macos-universal.zip
+          if wails3 task darwin:create:dmg; then
+            cp bin/bergamot.dmg dist/bergamot-macos-universal.dmg
+          else
+            echo "Styled DMG creation failed in headless CI; falling back to hdiutil"
+            rm -rf dmg-staging
+            mkdir -p dmg-staging
+            cp -R bin/bergamot.app dmg-staging/
+            ln -s /Applications dmg-staging/Applications
+            hdiutil create -volname "Bergamot" -srcfolder dmg-staging -ov -format UDZO dist/bergamot-macos-universal.dmg
+            rm -rf dmg-staging
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  build-linux:
+    name: Build Linux
+    needs: test
+    runs-on: ubuntu-24.04
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+      NO_STRIP: '1'
+      GIT_COMMITTER_NAME: Bergamot
+      GIT_COMMITTER_EMAIL: noreply@github.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Linux GTK4 & WebKitGTK 6.0 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config build-essential file
+
+      - name: Install Wails v3 CLI
+        run: go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
+
+      - name: Stamp release version
+        env:
+          NUMERIC_VERSION: ${{ needs.test.outputs.numeric_version }}
+          FULL_VERSION: ${{ needs.test.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          sed -i -E "s|^([[:space:]]*version:[[:space:]]*)\"[^\"]*\"|\1\"${NUMERIC_VERSION}\"|" build/config.yml
+          wails3 task common:update:build-assets
+          sed -i -E "s|^([[:space:]]*version:[[:space:]]*)\"[^\"]*\"|\1\"${FULL_VERSION}\"|" build/linux/nfpm/nfpm.yaml
+          sed -i -E "s|homepage: \"https://wails.io\"|homepage: \"https://github.com/${REPO}\"|" build/linux/nfpm/nfpm.yaml
+
+      - name: Build Linux binary and packages
+        run: |
+          mkdir -p dist
+          wails3 task linux:build
+          tar -czf dist/bergamot-linux-amd64.tar.gz -C bin bergamot
+          wails3 task linux:create:deb
+          wails3 task linux:create:rpm
+          cp bin/*.deb dist/
+          cp bin/*.rpm dist/
+          if wails3 task linux:create:appimage; then
+            APPIMAGE_FILE=$(find bin -maxdepth 1 -name '*.AppImage' | head -n 1)
+            if [ -n "${APPIMAGE_FILE}" ]; then
+              cp "${APPIMAGE_FILE}" dist/bergamot-linux-amd64.AppImage
+            fi
+          else
+            echo "::warning::AppImage generation failed; continuing with tar.gz, deb, and rpm"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  release:
+    name: Package Manifests & Publish Release
+    needs: [test, build-windows, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums and package manager manifests
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+          export WIN_AMD64_SHA=$(sha256sum bergamot-windows-amd64.zip | awk '{print $1}')
+          export WIN_ARM64_SHA=$(sha256sum bergamot-windows-arm64.zip | awk '{print $1}')
+          export MAC_DMG_SHA=$(sha256sum bergamot-macos-universal.dmg | awk '{print $1}')
+
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          version = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+
+          scoop_path = pathlib.Path("../packaging/scoop/bergamot.json")
+          scoop = json.loads(scoop_path.read_text())
+          scoop["version"] = version
+          scoop["homepage"] = f"https://github.com/{repo}"
+          scoop["architecture"]["64bit"]["url"] = f"https://github.com/{repo}/releases/download/v{version}/bergamot-windows-amd64.zip"
+          scoop["architecture"]["64bit"]["hash"] = os.environ["WIN_AMD64_SHA"]
+          scoop["architecture"]["arm64"]["url"] = f"https://github.com/{repo}/releases/download/v{version}/bergamot-windows-arm64.zip"
+          scoop["architecture"]["arm64"]["hash"] = os.environ["WIN_ARM64_SHA"]
+          scoop["checkver"]["github"] = f"https://github.com/{repo}"
+          scoop["autoupdate"]["architecture"]["64bit"]["url"] = f"https://github.com/{repo}/releases/download/v$version/bergamot-windows-amd64.zip"
+          scoop["autoupdate"]["architecture"]["arm64"]["url"] = f"https://github.com/{repo}/releases/download/v$version/bergamot-windows-arm64.zip"
+          pathlib.Path("bergamot.json").write_text(json.dumps(scoop, indent=4) + "\n")
+
+          cask_tmpl = pathlib.Path("../packaging/homebrew/bergamot.rb").read_text()
+          cask = (
+              cask_tmpl
+              .replace('version "0.1.0"', f'version "{version}"')
+              .replace('sha256 "REPLACE_WITH_SHA256"', f'sha256 "{os.environ["MAC_DMG_SHA"]}"')
+              .replace('https://github.com/bnuprst/Bergamot', f'https://github.com/{repo}')
+          )
+          pathlib.Path("bergamot.rb").write_text(cask)
+          PY
+
+      - name: Upload combined release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+
+      - name: Prepare release notes
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          PRERELEASE: ${{ needs.test.outputs.prerelease }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ "${PRERELEASE}" = "true" ]; then
+            cat <<'EOF' > release-body.md
+          ### Prerelease Install
+
+          > This is a prerelease build. The Scoop bucket and Homebrew tap track stable releases only—download the platform artifacts attached below to test this build.
+
+          - **Windows:** Download `bergamot-windows-amd64-installer.exe` / `bergamot-windows-arm64-installer.exe` or portable `.zip` below.
+          - **macOS:** Download `bergamot-macos-universal.dmg` or `.zip` below. Builds are not yet Apple-notarized; if Gatekeeper blocks the first launch, run `xattr -cr /Applications/Bergamot.app` or allow it in **System Settings → Privacy & Security**.
+          - **Linux:** Download `.AppImage`, `.deb`, `.rpm`, or `.tar.gz` below.
+          EOF
+          else
+            cat <<EOF > release-body.md
+          ### Quick Install
+
+          **Windows (Scoop):**
+          \`\`\`powershell
+          scoop bucket add ${OWNER} https://github.com/${OWNER}/scoop-bucket
+          scoop install ${OWNER}/bergamot
+          \`\`\`
+
+          **macOS (Homebrew):**
+          \`\`\`sh
+          brew install --cask ${OWNER}/tap/bergamot
+          \`\`\`
+          > Note: Builds are not yet Apple-notarized. If macOS Gatekeeper blocks the first launch, run \`xattr -cr /Applications/Bergamot.app\` or allow it in **System Settings → Privacy & Security**.
+
+          **Linux:**
+          Download \`.AppImage\`, \`.deb\`, \`.rpm\`, or \`.tar.gz\` below.
+          EOF
+          fi
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ needs.test.outputs.prerelease == 'true' }}
+          files: dist/*
+          body_path: release-body.md
+
+      - name: Update Scoop bucket and Homebrew tap (if TAP_GITHUB_TOKEN is set)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.test.outputs.prerelease != 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          VERSION: ${{ needs.test.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ -z "${TAP_TOKEN}" ]; then
+            echo "TAP_GITHUB_TOKEN not set; skipping Scoop/Homebrew tap push. Generated manifests are attached to the GitHub Release."
+            exit 0
+          fi
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/scoop-bucket.git" scoop-repo; then
+            mkdir -p scoop-repo/bucket
+            cp dist/bergamot.json scoop-repo/bucket/bergamot.json
+            (
+              cd scoop-repo
+              git add bucket/bergamot.json
+              if ! git diff --cached --quiet; then
+                git commit -m "bergamot: update to ${VERSION}"
+                git push
+              fi
+            )
+          else
+            echo "::warning::Could not clone ${OWNER}/scoop-bucket; skipping Scoop update"
+          fi
+
+          if git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/homebrew-tap.git" brew-repo; then
+            mkdir -p brew-repo/Casks
+            cp dist/bergamot.rb brew-repo/Casks/bergamot.rb
+            (
+              cd brew-repo
+              git add Casks/bergamot.rb
+              if ! git diff --cached --quiet; then
+                git commit -m "bergamot: update to ${VERSION}"
+                git push
+              fi
+            )
+          else
+            echo "::warning::Could not clone ${OWNER}/homebrew-tap; skipping Homebrew tap update"
+          fi

@@ -22,6 +22,29 @@ A lightweight, local-first Markdown and Zettelkasten desktop note editor powered
 | `Tab` / `Shift + Tab` (in table) | Move to next / previous cell (appends a row at the end) |
 | `Enter` / `Escape` (in table) | Move down a row / cancel cell edit |
 
+## Installation
+
+Download installers or portable binaries from [GitHub Releases](https://github.com/bnuprst/Bergamot/releases) (Windows `.exe`/`.zip`, macOS `.dmg`/`.zip`, Linux `.AppImage`/`.deb`/`.rpm`/`.tar.gz`), or install via a package manager:
+
+### Windows (Scoop)
+
+```powershell
+scoop bucket add bnuprst https://github.com/bnuprst/scoop-bucket
+scoop install bnuprst/bergamot
+```
+
+### macOS (Homebrew)
+
+```sh
+brew install --cask bnuprst/tap/bergamot
+```
+
+> **Note:** Builds are not yet Apple-notarized. If macOS Gatekeeper blocks the first launch, run `xattr -cr /Applications/Bergamot.app` or allow Bergamot in **System Settings → Privacy & Security**.
+
+### Releasing
+
+See [packaging/README.md](packaging/README.md) for automated release and package-manager tap setup.
+
 ## Tech Stack
 
 - **Backend:** Go (`1.26+`), [Wails v3](https://v3.wails.io/), `fsnotify`

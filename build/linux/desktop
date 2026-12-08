@@ -1,13 +1,13 @@
 [Desktop Entry]
 Version=1.0
-Name=My Product
-Comment=A zettlr-lite application
+Name=Bergamot
+Comment=Lightweight WYSIWYG Markdown and Zettelkasten editor
 # The Exec line includes %u to pass the URL to the application
-Exec=/usr/local/bin/zettlr-lite.exe %u
+Exec=/usr/local/bin/bergamot %u
 Terminal=false
 Type=Application
-Icon=zettlr-lite.exe
+Icon=bergamot
 Categories=Utility;
-StartupWMClass=zettlr-lite.exe
+StartupWMClass=bergamot
 
  
