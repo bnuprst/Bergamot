@@ -13,6 +13,16 @@ import FileTreeItem from './components/FileTreeItem.vue'
 import MarkdownEditor from './components/MarkdownEditor.vue'
 import { NoteLifecycleController, type SaveState } from './noteLifecycle'
 import { isPathInsideWorkspace, relativeFromWorkspace, samePath } from './pathUtils'
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  KEYBOARD_RESIZE_LARGE_STEP,
+  KEYBOARD_RESIZE_STEP,
+  MIN_SIDEBAR_WIDTH,
+  SIDEBAR_WIDTH_STORAGE_KEY,
+  clampSidebarWidth,
+  getMaxSidebarWidth,
+  parseStoredSidebarWidth,
+} from './sidebarResize'
 
 const workspaces = ref<WorkspaceRoot[]>([])
 const openFiles = ref<FileNode[]>([])
@@ -131,6 +141,88 @@ const theme = ref<'dark' | 'light'>(
   (localStorage.getItem('bergamot-theme') as 'dark' | 'light') || 'dark'
 )
 const wysiwyg = ref(localStorage.getItem('bergamot-wysiwyg') !== 'false')
+
+const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1180)
+const sidebarWidth = ref(parseStoredSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)))
+const isResizingSidebar = ref(false)
+const maxSidebarWidth = computed(() => getMaxSidebarWidth(viewportWidth.value))
+const effectiveSidebarWidth = computed(() =>
+  clampSidebarWidth(sidebarWidth.value, viewportWidth.value)
+)
+
+let resizePointerId: number | null = null
+let resizeStartX = 0
+let resizeStartWidth = DEFAULT_SIDEBAR_WIDTH
+let resizeDidMove = false
+
+function persistSidebarWidth(width: number) {
+  localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width))
+}
+
+function onWindowResize() {
+  viewportWidth.value = window.innerWidth
+}
+
+function onSidebarResizeStart(e: PointerEvent) {
+  if (e.button !== 0) return
+  e.preventDefault()
+  const handle = e.currentTarget as HTMLElement | null
+  resizePointerId = e.pointerId
+  resizeStartX = e.clientX
+  resizeStartWidth = effectiveSidebarWidth.value
+  resizeDidMove = false
+  isResizingSidebar.value = true
+  handle?.setPointerCapture(e.pointerId)
+}
+
+function onSidebarResizeMove(e: PointerEvent) {
+  if (!isResizingSidebar.value || e.pointerId !== resizePointerId) return
+  const deltaX = e.clientX - resizeStartX
+  if (!resizeDidMove && Math.round(deltaX) === 0) return
+  resizeDidMove = true
+  sidebarWidth.value = clampSidebarWidth(resizeStartWidth + deltaX, viewportWidth.value)
+}
+
+function finishSidebarResize(e: PointerEvent) {
+  if (!isResizingSidebar.value || e.pointerId !== resizePointerId) return
+  const handle = e.currentTarget as HTMLElement | null
+  if (handle?.hasPointerCapture(e.pointerId)) {
+    handle.releasePointerCapture(e.pointerId)
+  }
+  const didMove = resizeDidMove
+  resizePointerId = null
+  resizeDidMove = false
+  isResizingSidebar.value = false
+  if (didMove) {
+    sidebarWidth.value = effectiveSidebarWidth.value
+    persistSidebarWidth(sidebarWidth.value)
+  }
+}
+
+function resetSidebarWidth() {
+  sidebarWidth.value = DEFAULT_SIDEBAR_WIDTH
+  persistSidebarWidth(sidebarWidth.value)
+}
+
+function onSidebarResizerKeydown(e: KeyboardEvent) {
+  const step = e.shiftKey ? KEYBOARD_RESIZE_LARGE_STEP : KEYBOARD_RESIZE_STEP
+  let nextWidth: number | null = null
+  if (e.key === 'ArrowLeft') {
+    nextWidth = clampSidebarWidth(effectiveSidebarWidth.value - step, viewportWidth.value)
+  } else if (e.key === 'ArrowRight') {
+    nextWidth = clampSidebarWidth(effectiveSidebarWidth.value + step, viewportWidth.value)
+  } else if (e.key === 'Home') {
+    nextWidth = MIN_SIDEBAR_WIDTH
+  } else if (e.key === 'End') {
+    nextWidth = maxSidebarWidth.value
+  } else if (e.key === 'Enter' || e.key === '0') {
+    nextWidth = DEFAULT_SIDEBAR_WIDTH
+  }
+  if (nextWidth === null) return
+  e.preventDefault()
+  sidebarWidth.value = nextWidth
+  persistSidebarWidth(nextWidth)
+}
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let unsubWorkspace: (() => void) | null = null
@@ -481,6 +573,7 @@ onMounted(async () => {
   applyTheme(theme.value)
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('resize', onWindowResize)
   unsubWorkspace = Events.On('workspace:changed', () => {
     void refreshWorkspaceData()
   })
@@ -507,6 +600,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('beforeunload', onBeforeUnload)
+  window.removeEventListener('resize', onWindowResize)
   lifecycle.dispose()
   if (searchTimer) clearTimeout(searchTimer)
   unsubWorkspace?.()
@@ -516,8 +610,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="layout">
-    <aside class="sidebar">
+  <div class="layout" :class="{ resizing: isResizingSidebar }">
+    <aside class="sidebar" :style="{ width: `${effectiveSidebarWidth}px` }">
       <header class="sidebar-header">
         <div class="brand-title">
           <img class="brand-icon" src="/favicon.png" alt="" aria-hidden="true" />
@@ -705,6 +799,26 @@ onBeforeUnmount(() => {
       </div>
     </aside>
 
+    <div
+      class="sidebar-resizer"
+      :class="{ active: isResizingSidebar }"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize sidebar"
+      :aria-valuemin="MIN_SIDEBAR_WIDTH"
+      :aria-valuemax="maxSidebarWidth"
+      :aria-valuenow="effectiveSidebarWidth"
+      tabindex="0"
+      title="Drag to resize sidebar (double-click to reset)"
+      @pointerdown="onSidebarResizeStart"
+      @pointermove="onSidebarResizeMove"
+      @pointerup="finishSidebarResize"
+      @pointercancel="finishSidebarResize"
+      @lostpointercapture="finishSidebarResize"
+      @dblclick="resetSidebarWidth"
+      @keydown="onSidebarResizerKeydown"
+    />
+
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
@@ -827,16 +941,56 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.layout.resizing {
+  user-select: none;
+  cursor: col-resize;
+}
+
+.layout.resizing * {
+  cursor: col-resize !important;
+}
+
 .sidebar {
   width: 270px;
-  min-width: 220px;
-  max-width: 340px;
+  flex-shrink: 0;
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   padding: 0 10px 10px;
   gap: 10px;
+}
+
+.sidebar-resizer {
+  width: 7px;
+  margin-left: -4px;
+  margin-right: -3px;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 10;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.sidebar-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer:focus-visible::after,
+.sidebar-resizer.active::after {
+  background: var(--accent);
+}
+
+.sidebar-resizer:focus-visible {
+  outline: none;
 }
 
 .sidebar-header {
