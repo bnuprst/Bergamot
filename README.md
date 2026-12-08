@@ -1,59 +1,94 @@
-# Welcome to Your New Wails3 Project!
+# Bergamot
 
-Congratulations on generating your Wails3 application! This README will guide you through the next steps to get your project up and running.
+A lightweight, local-first Markdown and Zettelkasten desktop note editor powered by **Go**, **Wails v3**, **Vue 3**, and **CodeMirror 6**.
+
+## Features
+
+- **Local-First Workspaces** — Open any folder of plain Markdown (`.md`) files with live filesystem watching (`fsnotify`), recursive file tree navigation, and workspace path safety checks.
+- **WYSIWYG Live Preview & Source Mode** — Built on CodeMirror 6 with one-click switching between Live Preview (headings, bold/italic/strikethrough, inline code, links, task checkboxes, blockquotes, fenced code blocks, horizontal rules, and `#tags`) and raw Markdown source.
+- **Interactive GFM Table Editor** — Renders Markdown pipe tables directly in Live mode with inline cell editing, keyboard navigation (`Tab`, `Shift+Tab`, `Enter`, `Escape`), and Zettlr-style floating edge controls for inserting/deleting rows and columns and toggling column alignment.
+- **Instant Full-Text & `#tag` Search** — Fast in-memory Go indexing for instant full-text search with snippets and clickable `#tag` filtering.
+- **Reliable Autosave & Note Lifecycle** — Debounced autosave serialized with create, rename, and delete operations, plus close-time flush coordination with an unsaved-changes fallback dialog.
+- **Dark & Light Themes** — Built-in theme toggle persisted across sessions.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl/Cmd + K` or `Ctrl/Cmd + P` | Focus note search |
+| `Ctrl/Cmd + N` | Create a new note |
+| `Ctrl/Cmd + S` | Save immediately |
+| `Tab` / `Shift + Tab` (in table) | Move to next / previous cell (appends a row at the end) |
+| `Enter` / `Escape` (in table) | Move down a row / cancel cell edit |
+
+## Tech Stack
+
+- **Backend:** Go (`1.26+`), [Wails v3](https://v3.wails.io/), `fsnotify`
+- **Frontend:** Vue 3, TypeScript, Vite, [CodeMirror 6](https://codemirror.net/)
 
 ## Getting Started
 
-1. Navigate to your project directory in the terminal.
+### Prerequisites
 
-2. To run your application in development mode, use the following command:
+- [Go](https://go.dev/) 1.26+
+- [Node.js](https://nodejs.org/) 22+ and `npm`
+- [Wails v3 CLI](https://v3.wails.io/) (for `wails3 dev` / packaging)
 
-   ```
-   wails3 dev
-   ```
+### Install Frontend Dependencies
 
-   This will start your application and enable hot-reloading for both frontend and backend changes.
+```sh
+npm --prefix frontend install
+```
 
-3. To build your application for production, use:
+### Run in Development Mode
 
-   ```
-   wails3 build
-   ```
+```sh
+wails3 dev
+```
 
-   This will create a production-ready executable in the `build` directory.
+### Build for Production
 
-## Exploring Wails3 Features
+Using Wails v3:
 
-Now that you have your project set up, it's time to explore the features that Wails3 offers:
+```sh
+wails3 build
+```
 
-1. **Check out the examples**: The best way to learn is by example. Visit the `examples` directory in the `v3/examples` directory to see various sample applications.
+Or manually (frontend bundle + embedded Go desktop binary):
 
-2. **Run an example**: To run any of the examples, navigate to the example's directory and use:
+```sh
+npm --prefix frontend run build
+go build -tags production -trimpath -buildvcs=false -ldflags="-w -s -H windowsgui" -o bin/bergamot.exe .
+```
 
-   ```
-   go run .
-   ```
+### Run Tests
 
-   Note: Some examples may be under development during the alpha phase.
+```sh
+# Frontend unit & integration tests (table model, CodeMirror table widget, note lifecycle)
+npm --prefix frontend test
 
-3. **Explore the documentation**: Visit the [Wails3 documentation](https://v3.wails.io/) for in-depth guides and API references.
-
-4. **Join the community**: Have questions or want to share your progress? Join the [Wails Discord](https://discord.gg/JDdSxwjhGf) or visit the [Wails discussions on GitHub](https://github.com/wailsapp/wails/discussions).
+# Backend Go tests (workspace service, path safety, close coordinator)
+go test -v ./...
+```
 
 ## Project Structure
 
-Take a moment to familiarize yourself with your project structure:
-
-- `frontend/`: Contains your frontend code (HTML, CSS, JavaScript/TypeScript)
-- `main.go`: The entry point of your Go backend
-- `app.go`: Define your application structure and methods here
-- `wails.json`: Configuration file for your Wails project
-
-## Next Steps
-
-1. Modify the frontend in the `frontend/` directory to create your desired UI.
-2. Add backend functionality in `main.go`.
-3. Use `wails3 dev` to see your changes in real-time.
-4. When ready, build your application with `wails3 build`.
-
-Happy coding with Wails3! If you encounter any issues or have questions, don't hesitate to consult the documentation or reach out to the Wails community.
+```text
+.
+├── main.go                       # Wails v3 app setup, window hooks, and embedded frontend
+├── close_coordinator.go          # Correlated close-flush and unsaved-changes dialog state machine
+├── workspaceservice.go           # Workspace indexing, file watching, search, tags, and file CRUD
+├── frontend/
+│   ├── src/
+│   │   ├── App.vue               # Main layout, sidebar, search/tags, and top/status bars
+│   │   ├── noteLifecycle.ts      # Async note open/edit/autosave/rename/delete coordinator
+│   │   ├── components/
+│   │   │   ├── MarkdownEditor.vue # CodeMirror 6 wrapper with theme & Live/Source toggle
+│   │   │   └── FileTreeItem.vue   # Recursive workspace folder/note tree item
+│   │   └── editor/
+│   │       ├── livePreview.ts    # CodeMirror 6 Live Preview decorations & theme
+│   │       ├── tableModel.ts     # GFM pipe table parser, cell escaping, and structural mutations
+│   │       └── tableWidget.ts    # Interactive table widget with Zettlr-style floating controls
+│   └── tests/                    # Node test suites for table model, integration, and lifecycle
+└── build/                        # Wails v3 platform build configurations & icons
+```
