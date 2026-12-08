@@ -279,6 +279,15 @@ test('appending a row and adding a column to a blockquoted header-only table pre
   assert.equal(collectTableWidgets(state).length, 1)
 })
 
+test('table block widget uses padding rather than vertical margin so CodeMirror hit-testing stays aligned', () => {
+  const rulesText = JSON.stringify(tablePreviewTheme)
+  const match = rulesText.match(/\.cm-live-table-wrap\s*\{[^}]*\}/)
+  assert.ok(match, 'expected .cm-live-table-wrap rule in tablePreviewTheme')
+  const wrapRule = match[0]
+  assert.match(wrapRule, /margin:\s*0\b/)
+  assert.match(wrapRule, /padding:\s*20px 0\b/)
+})
+
 test('entering Markdown block syntax in pipe-less table cells adds outer pipe and preserves table', () => {
   // 1. Typing `# title` keystroke-by-keystroke into the first header cell
   let headerState = EditorState.create({

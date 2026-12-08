@@ -849,7 +849,8 @@ export const tablePreviewField = StateField.define<DecorationSet>({
 export const tablePreviewTheme = EditorView.baseTheme({
   '.cm-live-table-wrap': {
     position: 'relative',
-    margin: '20px 0',
+    margin: '0',
+    padding: '20px 0',
     overflow: 'visible',
   },
   '.cm-live-table-scroll': {
@@ -931,7 +932,7 @@ export const tablePreviewTheme = EditorView.baseTheme({
       pointerEvents: 'auto',
     },
   '.cm-live-table-bar-top': {
-    top: '-32px',
+    top: '-12px',
     left: '0px',
     padding: '2px',
     gap: '1px',
@@ -981,7 +982,7 @@ export const tablePreviewTheme = EditorView.baseTheme({
     width: '8px',
   },
   '.cm-live-table-edge-add-bottom': {
-    bottom: '-24px',
+    bottom: '-4px',
     left: '50%',
     transform: 'translateX(-50%)',
     width: '36px',
