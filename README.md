@@ -4,7 +4,7 @@ A lightweight, local-first Markdown and Zettelkasten desktop note editor powered
 
 ## Features
 
-- **Local-First Workspaces** — Open any folder of plain Markdown (`.md`) files with live filesystem watching (`fsnotify`), recursive file tree navigation, and workspace path safety checks.
+- **Multiple Workspaces & Individual Files** — Open multiple Markdown folders simultaneously alongside standalone individual files (via UI, `Ctrl/Cmd + O`, or CLI arguments), with live filesystem watching (`fsnotify`), collapsible file trees, and workspace/file path safety checks.
 - **WYSIWYG Live Preview & Source Mode** — Built on CodeMirror 6 with one-click switching between Live Preview (headings, bold/italic/strikethrough, inline code, links, task checkboxes, blockquotes, fenced code blocks, horizontal rules, and `#tags`) and raw Markdown source.
 - **Interactive GFM Table Editor** — Renders Markdown pipe tables directly in Live mode with inline cell editing, keyboard navigation (`Tab`, `Shift+Tab`, `Enter`, `Escape`), and Zettlr-style floating edge controls for inserting/deleting rows and columns and toggling column alignment.
 - **Instant Full-Text & `#tag` Search** — Fast in-memory Go indexing for instant full-text search with snippets and clickable `#tag` filtering.
@@ -16,6 +16,7 @@ A lightweight, local-first Markdown and Zettelkasten desktop note editor powered
 | Shortcut | Action |
 |---|---|
 | `Ctrl/Cmd + K` or `Ctrl/Cmd + P` | Focus note search |
+| `Ctrl/Cmd + O` | Open individual file(s) |
 | `Ctrl/Cmd + N` | Create a new note |
 | `Ctrl/Cmd + S` | Save immediately |
 | `Tab` / `Shift + Tab` (in table) | Move to next / previous cell (appends a row at the end) |

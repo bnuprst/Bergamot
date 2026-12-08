@@ -1,16 +1,24 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Events } from '@wailsio/runtime'
 import * as Workspace from '../bindings/bergamot/workspaceservice'
-import type { FileNode, NoteDocument, SearchResult, TagCount } from '../bindings/bergamot/models'
+import type {
+  FileNode,
+  NoteDocument,
+  SearchResult,
+  TagCount,
+  WorkspaceRoot,
+} from '../bindings/bergamot/models'
 import FileTreeItem from './components/FileTreeItem.vue'
 import MarkdownEditor from './components/MarkdownEditor.vue'
 import { NoteLifecycleController, type SaveState } from './noteLifecycle'
+import { isPathInsideWorkspace, relativeFromWorkspace, samePath } from './pathUtils'
 
-const workspacePath = ref('')
-const tree = ref<FileNode[]>([])
+const workspaces = ref<WorkspaceRoot[]>([])
+const openFiles = ref<FileNode[]>([])
 const tags = ref<TagCount[]>([])
 const searchResults = ref<SearchResult[]>([])
+const collapsedWorkspaces = ref<Record<string, boolean>>({})
 
 const searchQuery = ref('')
 const activeTag = ref('')
@@ -20,6 +28,104 @@ const activeNote = ref<NoteDocument | null>(null)
 const editorContent = ref('')
 const saveState = ref<SaveState>('saved')
 const statusError = ref('')
+
+interface ModalConfig {
+  mode: 'prompt' | 'confirm'
+  title: string
+  message?: string
+  placeholder?: string
+  confirmLabel: string
+  danger?: boolean
+  value: string
+}
+
+const modalRef = ref<HTMLDialogElement | null>(null)
+const modalInputRef = ref<HTMLInputElement | null>(null)
+const modalState = ref<ModalConfig | null>(null)
+let modalResolve: ((result: string | boolean | null) => void) | null = null
+
+function closeModal(result: string | boolean | null) {
+  const resolver = modalResolve
+  modalResolve = null
+  if (modalRef.value?.open) {
+    modalRef.value.close()
+  }
+  modalState.value = null
+  resolver?.(result)
+}
+
+async function openPrompt(opts: {
+  title: string
+  message?: string
+  placeholder?: string
+  initialValue?: string
+  confirmLabel?: string
+  selectStem?: boolean
+}): Promise<string | null> {
+  if (modalResolve) closeModal(null)
+  modalState.value = {
+    mode: 'prompt',
+    title: opts.title,
+    message: opts.message,
+    placeholder: opts.placeholder ?? '',
+    confirmLabel: opts.confirmLabel ?? 'OK',
+    value: opts.initialValue ?? '',
+  }
+  return new Promise<string | null>((resolve) => {
+    modalResolve = (res) => resolve(typeof res === 'string' ? res : null)
+    void nextTick(() => {
+      modalRef.value?.showModal()
+      const input = modalInputRef.value
+      if (input) {
+        input.focus()
+        if (opts.selectStem && input.value) {
+          const dot = input.value.lastIndexOf('.')
+          input.setSelectionRange(0, dot > 0 ? dot : input.value.length)
+        } else {
+          input.select()
+        }
+      }
+    })
+  })
+}
+
+async function openConfirm(opts: {
+  title: string
+  message: string
+  confirmLabel?: string
+  danger?: boolean
+}): Promise<boolean> {
+  if (modalResolve) closeModal(false)
+  modalState.value = {
+    mode: 'confirm',
+    title: opts.title,
+    message: opts.message,
+    confirmLabel: opts.confirmLabel ?? 'Confirm',
+    danger: opts.danger,
+    value: '',
+  }
+  return new Promise<boolean>((resolve) => {
+    modalResolve = (res) => resolve(res === true)
+    void nextTick(() => {
+      modalRef.value?.showModal()
+    })
+  })
+}
+
+function onModalSubmit() {
+  if (!modalState.value) return
+  if (modalState.value.mode === 'prompt') {
+    closeModal(modalState.value.value)
+  } else {
+    closeModal(true)
+  }
+}
+
+function onModalBackdropClick(e: MouseEvent) {
+  if (e.target === modalRef.value) {
+    closeModal(modalState.value?.mode === 'confirm' ? false : null)
+  }
+}
 
 const theme = ref<'dark' | 'light'>(
   (localStorage.getItem('bergamot-theme') as 'dark' | 'light') || 'dark'
@@ -32,10 +138,10 @@ let unsubCloseRequested: (() => void) | null = null
 let unsubDiscardClose: (() => void) | null = null
 
 const lifecycle = new NoteLifecycleController({
-  readFile: (relPath) => Workspace.ReadFile(relPath),
-  saveFile: (relPath, content) => Workspace.SaveFile(relPath, content),
-  renameFile: (oldRelPath, newName) => Workspace.RenameFile(oldRelPath, newName),
-  deleteFile: (relPath) => Workspace.DeleteFile(relPath),
+  readFile: (targetPath) => Workspace.ReadFile(targetPath),
+  saveFile: (targetPath, content) => Workspace.SaveFile(targetPath, content),
+  renameFile: (oldPath, newName) => Workspace.RenameFile(oldPath, newName),
+  deleteFile: (targetPath) => Workspace.DeleteFile(targetPath),
   onAfterSave: async () => {
     tags.value = (await Workspace.GetTags()) ?? []
   },
@@ -53,12 +159,35 @@ const lifecycle = new NoteLifecycleController({
   },
 })
 
+const hasAnySource = computed(() => workspaces.value.length > 0 || openFiles.value.length > 0)
 const isFiltering = computed(() => searchQuery.value.trim().length > 0 || activeTag.value.length > 0)
 
-const workspaceName = computed(() => {
-  if (!workspacePath.value) return 'No Workspace'
-  const parts = workspacePath.value.replace(/\\/g, '/').split('/').filter(Boolean)
-  return parts[parts.length - 1] || workspacePath.value
+function relativeNotePath(note: NoteDocument): string {
+  if (note.workspacePath) {
+    return relativeFromWorkspace(note.workspacePath, note.path)
+  }
+  return note.relPath || note.name
+}
+
+const activeDisplayPath = computed(() => {
+  const note = activeNote.value
+  if (!note) return 'Bergamot'
+  if (note.isStandalone) return note.name
+  const rel = relativeNotePath(note)
+  if (workspaces.value.length > 1 && note.workspaceName) {
+    return `${note.workspaceName} / ${rel}`
+  }
+  return rel
+})
+
+const statusBarLeft = computed(() => {
+  if (activeNote.value) return activeNote.value.path
+  if (workspaces.value.length === 1) return workspaces.value[0].path
+  if (workspaces.value.length > 1) return `${workspaces.value.length} workspaces open`
+  if (openFiles.value.length > 0) {
+    return `${openFiles.value.length} open file${openFiles.value.length === 1 ? '' : 's'}`
+  }
+  return 'No workspace or file open'
 })
 
 const wordCount = computed(() => {
@@ -67,6 +196,22 @@ const wordCount = computed(() => {
 })
 
 const charCount = computed(() => editorContent.value.length)
+
+function formatSearchPath(res: SearchResult): string {
+  if (res.isStandalone) return res.path
+  if (workspaces.value.length > 1 && res.workspaceName && res.relPath) {
+    return `${res.workspaceName} / ${res.relPath}`
+  }
+  return res.relPath || res.path
+}
+
+function isWorkspaceCollapsed(wsPath: string): boolean {
+  return Boolean(collapsedWorkspaces.value[wsPath])
+}
+
+function toggleWorkspaceCollapse(wsPath: string) {
+  collapsedWorkspaces.value[wsPath] = !collapsedWorkspaces.value[wsPath]
+}
 
 function applyTheme(mode: 'dark' | 'light') {
   document.documentElement.dataset.theme = mode
@@ -83,22 +228,73 @@ function toggleTheme() {
   applyTheme(theme.value)
 }
 
+function findNodeInTree(nodes: FileNode[] | null | undefined, targetPath: string): FileNode | null {
+  if (!nodes) return null
+  for (const node of nodes) {
+    if (!node.isDir && samePath(node.path, targetPath)) {
+      return node
+    }
+    if (node.isDir && node.children?.length) {
+      const found = findNodeInTree(node.children, targetPath)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+function syncActiveNoteOwnership() {
+  lifecycle.syncActiveNoteMetadata((note) => {
+    if (openFiles.value.some((f) => samePath(f.path, note.path))) {
+      if (note.isStandalone && !note.workspacePath && !note.workspaceName && !note.relPath) {
+        return null
+      }
+      return {
+        isStandalone: true,
+        workspacePath: '',
+        workspaceName: '',
+        relPath: '',
+      }
+    }
+
+    for (const ws of workspaces.value) {
+      const node = findNodeInTree(ws.children, note.path)
+      if (node) {
+        const nextRel = node.relPath || relativeFromWorkspace(ws.path, note.path)
+        if (
+          !note.isStandalone &&
+          samePath(note.workspacePath || '', ws.path) &&
+          note.workspaceName === ws.name &&
+          note.relPath === nextRel
+        ) {
+          return null
+        }
+        return {
+          isStandalone: false,
+          workspacePath: ws.path,
+          workspaceName: ws.name,
+          relPath: nextRel,
+        }
+      }
+    }
+
+    return null
+  })
+}
+
 async function refreshWorkspaceData() {
   try {
-    workspacePath.value = await Workspace.GetWorkspace()
-    if (!workspacePath.value) {
-      tree.value = []
-      tags.value = []
-      searchResults.value = []
-      return
-    }
-    const [nextTree, nextTags] = await Promise.all([
-      Workspace.GetTree(),
+    const [nextWorkspaces, nextOpenFiles, nextTags] = await Promise.all([
+      Workspace.GetWorkspaces(),
+      Workspace.GetOpenFiles(),
       Workspace.GetTags(),
     ])
-    tree.value = nextTree ?? []
+    workspaces.value = nextWorkspaces ?? []
+    openFiles.value = nextOpenFiles ?? []
     tags.value = nextTags ?? []
-    if (isFiltering.value) {
+    syncActiveNoteOwnership()
+    if (!hasAnySource.value) {
+      searchResults.value = []
+    } else if (isFiltering.value) {
       await runSearch()
     }
   } catch (err) {
@@ -107,17 +303,11 @@ async function refreshWorkspaceData() {
 }
 
 async function pickWorkspace() {
-  if (lifecycle.hasPendingSave()) {
-    const saved = await lifecycle.flushSave()
-    if (!saved) return
-  }
   statusError.value = ''
   try {
     const dir = await Workspace.PickWorkspace()
     if (dir) {
-      lifecycle.clearActiveNote()
-      activeTag.value = ''
-      searchQuery.value = ''
+      collapsedWorkspaces.value[dir] = false
       await refreshWorkspaceData()
     }
   } catch (err) {
@@ -125,8 +315,49 @@ async function pickWorkspace() {
   }
 }
 
-async function openNote(relPath: string) {
-  await lifecycle.openNote(relPath)
+async function removeWorkspace(wsPath: string) {
+  const matchesClosingWorkspace = (notePath: string) => {
+    if (!isPathInsideWorkspace(wsPath, notePath)) return false
+    if (openFiles.value.some((f) => samePath(f.path, notePath))) return false
+    const remainingWorkspaces = workspaces.value.filter((ws) => !samePath(ws.path, wsPath))
+    if (remainingWorkspaces.some((ws) => isPathInsideWorkspace(ws.path, notePath))) return false
+    return true
+  }
+
+  statusError.value = ''
+  await lifecycle.closeScope(matchesClosingWorkspace, async () => {
+    await Workspace.RemoveWorkspace(wsPath)
+    workspaces.value = workspaces.value.filter((ws) => !samePath(ws.path, wsPath))
+    delete collapsedWorkspaces.value[wsPath]
+  })
+}
+
+async function pickFiles() {
+  statusError.value = ''
+  try {
+    const opened = await Workspace.PickFiles()
+    if (opened && opened.length > 0) {
+      await refreshWorkspaceData()
+      await openNote(opened[0])
+    }
+  } catch (err) {
+    statusError.value = String(err)
+  }
+}
+
+async function closeStandaloneFile(filePath: string) {
+  statusError.value = ''
+  await lifecycle.closeScope(
+    (notePath) => samePath(notePath, filePath),
+    async () => {
+      await Workspace.CloseStandaloneFile(filePath)
+      openFiles.value = openFiles.value.filter((f) => !samePath(f.path, filePath))
+    }
+  )
+}
+
+async function openNote(targetPath: string) {
+  await lifecycle.openNote(targetPath)
 }
 
 async function flushSave(): Promise<boolean> {
@@ -137,15 +368,29 @@ function onEditorChange(next: string) {
   lifecycle.onEditorChange(next)
 }
 
-async function createNote(dirRelPath = '') {
-  if (!workspacePath.value) {
-    await pickWorkspace()
-    if (!workspacePath.value) return
+function defaultNewNoteDir(): string {
+  if (activeNote.value && !activeNote.value.isStandalone && activeNote.value.workspacePath) {
+    return activeNote.value.workspacePath
   }
-  const name = window.prompt('New note name (e.g. ideas.md):', '')
+  return workspaces.value[0]?.path ?? ''
+}
+
+async function createNote(dirPath = '') {
+  let targetDir = dirPath || defaultNewNoteDir()
+  if (!targetDir) {
+    await pickWorkspace()
+    targetDir = defaultNewNoteDir()
+    if (!targetDir) return
+  }
+  const name = await openPrompt({
+    title: 'New Note',
+    message: 'Enter a name for the new Markdown note:',
+    placeholder: 'ideas.md',
+    confirmLabel: 'Create',
+  })
   if (!name?.trim()) return
   try {
-    const createdPath = await Workspace.CreateFile(dirRelPath, name.trim())
+    const createdPath = await Workspace.CreateFile(targetDir, name.trim())
     await refreshWorkspaceData()
     await openNote(createdPath)
   } catch (err) {
@@ -153,19 +398,31 @@ async function createNote(dirRelPath = '') {
   }
 }
 
-async function renameNote(relPath: string, currentName: string) {
-  const next = window.prompt('Rename note:', currentName)
+async function renameNote(targetPath: string, currentName: string) {
+  const next = await openPrompt({
+    title: 'Rename Note',
+    initialValue: currentName,
+    confirmLabel: 'Rename',
+    selectStem: true,
+  })
   if (!next?.trim() || next.trim() === currentName) return
-  await lifecycle.renameNote(relPath, next.trim())
+  await lifecycle.renameNote(targetPath, next.trim())
 }
 
-async function deleteNote(relPath: string) {
-  if (!window.confirm(`Delete "${relPath}"?`)) return
-  await lifecycle.deleteNote(relPath)
+async function deleteNote(targetPath: string) {
+  const label = targetPath.split('/').pop() || targetPath
+  const confirmed = await openConfirm({
+    title: 'Delete Note',
+    message: `Delete "${label}" from disk? This cannot be undone.`,
+    confirmLabel: 'Delete',
+    danger: true,
+  })
+  if (!confirmed) return
+  await lifecycle.deleteNote(targetPath)
 }
 
 async function runSearch() {
-  if (!workspacePath.value) {
+  if (!hasAnySource.value) {
     searchResults.value = []
     return
   }
@@ -186,14 +443,20 @@ function clearFilters() {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
+  if (modalState.value) return
+  const key = e.key.toLowerCase()
+  if ((e.ctrlKey || e.metaKey) && (key === 'k' || key === 'p')) {
     e.preventDefault()
     searchInputRef.value?.focus()
     searchInputRef.value?.select()
   }
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n') {
+  if ((e.ctrlKey || e.metaKey) && key === 'n') {
     e.preventDefault()
     void createNote('')
+  }
+  if ((e.ctrlKey || e.metaKey) && key === 'o') {
+    e.preventDefault()
+    void pickFiles()
   }
 }
 
@@ -235,6 +498,10 @@ onMounted(async () => {
     lifecycle.setDiscardOnClose(true)
   })
   await refreshWorkspaceData()
+  const initialNote = await Workspace.GetInitialNote()
+  if (initialNote) {
+    await openNote(initialNote)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -252,11 +519,29 @@ onBeforeUnmount(() => {
   <div class="layout">
     <aside class="sidebar">
       <header class="sidebar-header">
-        <button class="workspace-btn" :title="workspacePath || 'Open folder'" @click="pickWorkspace">
+        <div class="brand-title">
           <span class="folder-dot">◈</span>
-          <span class="workspace-name">{{ workspaceName }}</span>
-        </button>
-        <button class="icon-btn" title="New Note (Ctrl+N)" @click="createNote('')">+</button>
+          <span class="workspace-name">Bergamot</span>
+        </div>
+        <div class="header-actions">
+          <button class="icon-btn" title="Open File (Ctrl+O)" @click="pickFiles">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2Z" />
+              <path d="M9.5 2v3.5H13" />
+            </svg>
+          </button>
+          <button class="icon-btn" title="Add Workspace Folder" @click="pickWorkspace">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+              <path d="M8 7v3.5M6.25 8.75h3.5" />
+            </svg>
+          </button>
+          <button class="icon-btn" title="New Note (Ctrl+N)" @click="createNote('')">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 3.5v9M3.5 8h9" />
+            </svg>
+          </button>
+        </div>
       </header>
 
       <div class="search-box">
@@ -288,10 +573,13 @@ onBeforeUnmount(() => {
       </section>
 
       <div class="list-area">
-        <template v-if="!workspacePath">
+        <template v-if="!hasAnySource">
           <div class="empty-sidebar">
-            <p>Open a folder of Markdown notes to get started.</p>
-            <button class="primary-btn" @click="pickWorkspace">Open Workspace</button>
+            <p>Open a folder or Markdown file to get started.</p>
+            <div class="empty-actions">
+              <button class="primary-btn" @click="pickWorkspace">Add Workspace</button>
+              <button class="secondary-btn" @click="pickFiles">Open File</button>
+            </div>
           </div>
         </template>
 
@@ -305,31 +593,114 @@ onBeforeUnmount(() => {
             v-for="res in searchResults"
             :key="res.path"
             class="search-item"
-            :class="{ active: activeNote?.path === res.path }"
+            :class="{ active: activeNote && samePath(activeNote.path, res.path) }"
             @click="openNote(res.path)"
           >
             <div class="search-title">{{ res.title || res.name }}</div>
-            <div class="search-path">{{ res.path }}</div>
+            <div class="search-path">{{ formatSearchPath(res) }}</div>
             <div v-if="res.snippet" class="search-snippet">{{ res.snippet }}</div>
           </button>
         </template>
 
         <template v-else>
-          <div class="section-label">Files</div>
-          <div v-if="!tree.length" class="empty-hint">
-            No Markdown files yet.
-            <button class="link-btn" @click="createNote('')">Create one</button>
-          </div>
-          <FileTreeItem
-            v-for="node in tree"
-            :key="node.path"
-            :node="node"
-            :active-path="activeNote?.path ?? ''"
-            @select="openNote"
-            @create-in="createNote"
-            @rename="renameNote"
-            @delete="deleteNote"
-          />
+          <section v-if="openFiles.length" class="sidebar-group">
+            <div class="section-label">
+              <span>Open Files</span>
+              <button
+                class="section-mini-btn"
+                title="Open File (Ctrl+O)"
+                @click="pickFiles"
+              >
+                +
+              </button>
+            </div>
+            <div
+              v-for="file in openFiles"
+              :key="file.path"
+              class="standalone-row"
+              :class="{ active: activeNote && samePath(activeNote.path, file.path) }"
+              @click="openNote(file.path)"
+            >
+              <span class="standalone-icon">•</span>
+              <span class="standalone-label" :title="file.path">
+                {{ file.title || file.name }}
+              </span>
+              <div class="row-actions" @click.stop>
+                <button
+                  class="mini-btn"
+                  title="Rename file"
+                  @click="renameNote(file.path, file.name)"
+                >
+                  ✎
+                </button>
+                <button
+                  class="mini-btn"
+                  title="Close file (keeps on disk)"
+                  @click="closeStandaloneFile(file.path)"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          </section>
+
+          <section v-if="workspaces.length" class="sidebar-group">
+            <div class="section-label">
+              <span>Workspaces</span>
+              <button
+                class="section-mini-btn"
+                title="Add Workspace Folder"
+                @click="pickWorkspace"
+              >
+                +
+              </button>
+            </div>
+            <div v-for="ws in workspaces" :key="ws.path" class="workspace-group">
+              <div
+                class="workspace-row"
+                :title="ws.path"
+                @click="toggleWorkspaceCollapse(ws.path)"
+              >
+                <span class="ws-chevron">{{ isWorkspaceCollapsed(ws.path) ? '▸' : '▾' }}</span>
+                <span class="ws-dot">◈</span>
+                <span class="ws-label">{{ ws.name }}</span>
+                <div class="row-actions" @click.stop>
+                  <button
+                    class="mini-btn"
+                    title="New note in workspace"
+                    @click="createNote(ws.path)"
+                  >
+                    +
+                  </button>
+                  <button
+                    class="mini-btn"
+                    title="Remove workspace (keeps files on disk)"
+                    @click="removeWorkspace(ws.path)"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="!isWorkspaceCollapsed(ws.path)" class="workspace-children">
+                <div v-if="!ws.children?.length" class="empty-hint ws-empty">
+                  No Markdown files yet.
+                  <button class="link-btn" @click="createNote(ws.path)">Create one</button>
+                </div>
+                <FileTreeItem
+                  v-for="node in ws.children ?? []"
+                  :key="node.path"
+                  :node="node"
+                  :active-path="activeNote?.path ?? ''"
+                  :depth="1"
+                  @select="openNote"
+                  @create-in="createNote"
+                  @rename="renameNote"
+                  @delete="deleteNote"
+                />
+              </div>
+            </div>
+          </section>
         </template>
       </div>
     </aside>
@@ -337,8 +708,14 @@ onBeforeUnmount(() => {
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <span v-if="activeNote" class="active-path">{{ activeNote.path }}</span>
-          <span v-else class="active-path muted">Bergamot</span>
+          <span
+            class="active-path"
+            :class="{ muted: !activeNote }"
+            :title="activeNote?.path || ''"
+          >
+            {{ activeDisplayPath }}
+          </span>
+          <span v-if="activeNote?.isStandalone" class="standalone-badge">File</span>
           <div v-if="activeNote?.tags?.length" class="note-tags">
             <button
               v-for="t in activeNote.tags"
@@ -388,19 +765,57 @@ onBeforeUnmount(() => {
         <p>Fast WYSIWYG Markdown notes &amp; instant #tag search powered by Go + Wails v3 + CodeMirror 6.</p>
         <div class="welcome-actions">
           <button class="primary-btn" @click="pickWorkspace">
-            {{ workspacePath ? 'Switch Workspace' : 'Open Workspace Folder' }}
+            {{ workspaces.length ? 'Add Workspace' : 'Open Workspace Folder' }}
           </button>
-          <button v-if="workspacePath" class="secondary-btn" @click="createNote('')">
+          <button class="secondary-btn" @click="pickFiles">
+            Open File
+          </button>
+          <button v-if="workspaces.length" class="secondary-btn" @click="createNote('')">
             New Note
           </button>
         </div>
       </div>
 
       <footer class="statusbar">
-        <span>{{ workspacePath || 'No workspace selected' }}</span>
+        <span class="status-path" :title="statusBarLeft">{{ statusBarLeft }}</span>
         <span v-if="activeNote">{{ wordCount }} words · {{ charCount }} chars</span>
       </footer>
     </main>
+
+    <dialog
+      ref="modalRef"
+      class="app-modal"
+      @cancel.prevent="closeModal(modalState?.mode === 'confirm' ? false : null)"
+      @click="onModalBackdropClick"
+    >
+      <form v-if="modalState" class="modal-card" @submit.prevent="onModalSubmit">
+        <h2 class="modal-title">{{ modalState.title }}</h2>
+        <p v-if="modalState.message" class="modal-message">{{ modalState.message }}</p>
+        <input
+          v-if="modalState.mode === 'prompt'"
+          ref="modalInputRef"
+          v-model="modalState.value"
+          type="text"
+          class="modal-input"
+          :placeholder="modalState.placeholder"
+        />
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="secondary-btn"
+            @click="closeModal(modalState.mode === 'confirm' ? false : null)"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            :class="modalState.danger ? 'danger-btn' : 'primary-btn'"
+          >
+            {{ modalState.confirmLabel }}
+          </button>
+        </div>
+      </form>
+    </dialog>
   </div>
 </template>
 
@@ -420,51 +835,65 @@ onBeforeUnmount(() => {
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  padding: 10px;
+  padding: 0 10px 10px;
   gap: 10px;
 }
 
 .sidebar-header {
+  height: 44px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
 }
 
-.workspace-btn {
+.brand-title {
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  text-align: left;
+  padding: 0 2px;
   font-weight: 600;
+  line-height: 1;
 }
 
-.workspace-btn:hover {
-  background: var(--bg-hover);
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .folder-dot {
   color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
 }
 
 .workspace-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  line-height: 1.2;
 }
 
 .icon-btn {
   width: 28px;
   height: 28px;
+  padding: 0;
   border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--text-muted);
   font-size: 16px;
+  line-height: 1;
+}
+
+.icon-btn svg {
+  display: block;
 }
 
 .icon-btn:hover {
@@ -513,7 +942,24 @@ onBeforeUnmount(() => {
   margin-bottom: 6px;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 6px;
+}
+
+.section-mini-btn {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  color: var(--text-faint);
+}
+
+.section-mini-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .tag-cloud {
@@ -553,7 +999,108 @@ onBeforeUnmount(() => {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  gap: 10px;
+}
+
+.sidebar-group {
+  display: flex;
+  flex-direction: column;
   gap: 2px;
+}
+
+.workspace-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: 4px;
+}
+
+.workspace-row,
+.standalone-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-muted);
+  transition: background-color 0.1s ease, color 0.1s ease;
+}
+
+.workspace-row {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.workspace-row:hover,
+.standalone-row:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.standalone-row.active {
+  background: var(--bg-active);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.ws-chevron,
+.standalone-icon {
+  width: 12px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.ws-dot {
+  font-size: 11px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ws-label,
+.standalone-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.row-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.workspace-row:hover .row-actions,
+.standalone-row:hover .row-actions {
+  display: flex;
+}
+
+.mini-btn {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mini-btn:hover {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.ws-empty {
+  padding: 4px 6px 6px 24px;
+  font-size: 12px;
 }
 
 .search-item {
@@ -582,6 +1129,9 @@ onBeforeUnmount(() => {
 .search-path {
   font-size: 11px;
   color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .search-snippet {
@@ -630,6 +1180,18 @@ onBeforeUnmount(() => {
 
 .active-path.muted {
   color: var(--text-muted);
+}
+
+.standalone-badge {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-faint);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .note-tags {
@@ -702,7 +1264,16 @@ onBeforeUnmount(() => {
 
 .welcome-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 10px;
+  margin-top: 10px;
+}
+
+.empty-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   margin-top: 10px;
 }
 
@@ -757,5 +1328,86 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
+}
+
+.status-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.app-modal {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-sidebar);
+  color: var(--text);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+  width: min(380px, calc(100vw - 32px));
+}
+
+.app-modal::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(2px);
+}
+
+.modal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.modal-message {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.modal-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.modal-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.danger-btn {
+  padding: 8px 14px;
+  border-radius: 6px;
+  background: var(--danger);
+  color: #ffffff;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.danger-btn:hover {
+  filter: brightness(1.08);
 }
 </style>

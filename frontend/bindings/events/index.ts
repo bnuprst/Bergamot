@@ -9,6 +9,21 @@ import type {} from "../github.com/wailsapp/wails/v3/internal/eventdata.js";
 import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
 
 /**
+ * Name of the custom event "app:close-requested".
+ */
+export const AppCloseRequested = "app:close-requested";
+
+/**
+ * Name of the custom event "app:close-response".
+ */
+export const AppCloseResponse = "app:close-response";
+
+/**
+ * Name of the custom event "app:discard-and-close".
+ */
+export const AppDiscardAndClose = "app:discard-and-close";
+
+/**
  * Name of the custom event "workspace:changed".
  */
 export const WorkspaceChanged = "workspace:changed";

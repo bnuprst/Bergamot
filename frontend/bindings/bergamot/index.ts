@@ -6,9 +6,11 @@ export {
     WorkspaceService
 };
 
-export {
+export type {
+    CloseResponse,
     FileNode,
     NoteDocument,
     SearchResult,
-    TagCount
+    TagCount,
+    WorkspaceRoot
 } from "./models.js";

@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"log"
+	"os"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -21,6 +22,7 @@ func init() {
 
 func main() {
 	workspace := NewWorkspaceService()
+	workspace.OpenStartupArgs(os.Args[1:])
 
 	app := application.New(application.Options{
 		Name:        "bergamot",

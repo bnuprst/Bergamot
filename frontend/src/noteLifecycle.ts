@@ -1,9 +1,15 @@
+import { pathKey, samePath } from './pathUtils.ts'
+
 export interface NoteDoc {
   path: string
+  relPath?: string
+  workspacePath?: string
+  workspaceName?: string
+  isStandalone?: boolean
   name: string
   title: string
   content: string
-  tags: string[]
+  tags: string[] | null
   wordCount: number
   modTime: number
 }
@@ -47,9 +53,12 @@ export class NoteLifecycleController {
   private inFlightSave: Promise<boolean> | null = null
   private inFlightRename: Promise<void> | null = null
   private inFlightDelete: Promise<void> | null = null
+  private inFlightClose: Promise<void> | null = null
 
   private readonly deletingPaths = new Set<string>()
   private readonly renamingPaths = new Set<string>()
+  private readonly closingMatchers = new Set<(path: string) => boolean>()
+  private readonly openRequests = new Map<number, string>()
   private readonly pathVersions = new Map<string, number>()
 
   constructor(api: NoteLifecycleApi) {
@@ -70,11 +79,27 @@ export class NoteLifecycleController {
   }
 
   private getPathVersion(relPath: string): number {
-    return this.pathVersions.get(relPath) ?? 0
+    return this.pathVersions.get(pathKey(relPath)) ?? 0
   }
 
   private bumpPathVersion(relPath: string) {
-    this.pathVersions.set(relPath, this.getPathVersion(relPath) + 1)
+    const key = pathKey(relPath)
+    this.pathVersions.set(key, (this.pathVersions.get(key) ?? 0) + 1)
+  }
+
+  private isDeleting(relPath: string): boolean {
+    return this.deletingPaths.has(pathKey(relPath))
+  }
+
+  private isRenaming(relPath: string): boolean {
+    return this.renamingPaths.has(pathKey(relPath))
+  }
+
+  private isPathClosing(relPath: string): boolean {
+    for (const matcher of this.closingMatchers) {
+      if (matcher(relPath)) return true
+    }
+    return false
   }
 
   private clearSaveTimer() {
@@ -93,7 +118,7 @@ export class NoteLifecycleController {
 
   hasPendingSave(): boolean {
     if (this.inFlightDelete !== null) return true
-    if (this.activeNote && this.deletingPaths.has(this.activeNote.path)) return false
+    if (this.activeNote && this.isDeleting(this.activeNote.path)) return false
     return (
       Boolean(this.activeNote) &&
       (this.docRevision !== this.savedRevision ||
@@ -114,59 +139,82 @@ export class NoteLifecycleController {
     this.emitState()
   }
 
+  syncActiveNoteMetadata(updater: (note: NoteDoc) => Partial<NoteDoc> | null) {
+    if (!this.activeNote) return
+    const patch = updater(this.activeNote)
+    if (!patch) return
+    this.activeNote = {
+      ...this.activeNote,
+      ...patch,
+    }
+    this.emitState()
+  }
+
   async openNote(relPath: string): Promise<void> {
-    if (this.deletingPaths.has(relPath) || this.renamingPaths.has(relPath)) return
+    if (
+      this.isDeleting(relPath) ||
+      this.isRenaming(relPath) ||
+      this.isPathClosing(relPath)
+    ) {
+      return
+    }
     const reqId = ++this.openRequestSeq
     const pathVer = this.getPathVersion(relPath)
+    this.openRequests.set(reqId, relPath)
 
     const isStale = () =>
       reqId !== this.openRequestSeq ||
-      this.deletingPaths.has(relPath) ||
-      this.renamingPaths.has(relPath) ||
+      this.isDeleting(relPath) ||
+      this.isRenaming(relPath) ||
+      this.isPathClosing(relPath) ||
       this.getPathVersion(relPath) !== pathVer
 
-    if (this.hasPendingSave()) {
-      const saved = await this.flushSave()
-      if (!saved || isStale()) return
-    }
-
-    const prevSession = this.activeDocSession
-    const prevRev = this.docRevision
-    this.api.onClearError?.()
-
     try {
-      const doc = await this.api.readFile(relPath)
-      if (
-        isStale() ||
-        (this.activeNote !== null && this.renamingPaths.has(this.activeNote.path))
-      ) {
-        return
+      if (this.hasPendingSave()) {
+        const saved = await this.flushSave()
+        if (!saved || isStale()) return
       }
-      if (
-        (this.activeDocSession === prevSession && this.docRevision !== prevRev) ||
-        (this.activeNote !== null && this.docRevision !== this.savedRevision)
-      ) {
-        // User edited the current note (including after renaming it) while readFile was in flight;
-        // preserve active edits rather than overwriting them.
-        return
+
+      const prevSession = this.activeDocSession
+      const prevRev = this.docRevision
+      this.api.onClearError?.()
+
+      try {
+        const doc = await this.api.readFile(relPath)
+        if (
+          isStale() ||
+          (this.activeNote !== null && this.isRenaming(this.activeNote.path))
+        ) {
+          return
+        }
+        if (
+          (this.activeDocSession === prevSession && this.docRevision !== prevRev) ||
+          (this.activeNote !== null && this.docRevision !== this.savedRevision)
+        ) {
+          // User edited the current note (including after renaming it) while readFile was in flight;
+          // preserve active edits rather than overwriting them.
+          return
+        }
+        this.activeDocSession++
+        this.activeNote = doc
+        this.editorContent = doc.content
+        this.docRevision = 0
+        this.savedRevision = 0
+        this.saveState = 'saved'
+        this.emitState()
+      } catch (err) {
+        if (isStale()) return
+        this.api.onError?.(`Failed to open ${relPath}: ${err}`)
       }
-      this.activeDocSession++
-      this.activeNote = doc
-      this.editorContent = doc.content
-      this.docRevision = 0
-      this.savedRevision = 0
-      this.saveState = 'saved'
-      this.emitState()
-    } catch (err) {
-      if (isStale()) return
-      this.api.onError?.(`Failed to open ${relPath}: ${err}`)
+    } finally {
+      this.openRequests.delete(reqId)
     }
   }
 
   private async runSerializedSave(): Promise<boolean> {
     while (this.activeNote && this.docRevision !== this.savedRevision) {
       if (this.discardOnClose) return true
-      if (this.deletingPaths.has(this.activeNote.path)) return true
+      if (this.isDeleting(this.activeNote.path)) return true
       if (this.inFlightRename) {
         await this.inFlightRename
         continue
@@ -179,7 +227,11 @@ export class NoteLifecycleController {
       try {
         await this.api.saveFile(targetPath, content)
       } catch (err) {
-        if (this.activeNote?.path === targetPath && !this.deletingPaths.has(targetPath)) {
+        if (
+          this.activeNote &&
+          samePath(this.activeNote.path, targetPath) &&
+          !this.isDeleting(targetPath)
+        ) {
           this.saveState = 'dirty'
           this.emitState()
           this.api.onError?.(`Save failed: ${err}`)
@@ -187,7 +239,11 @@ export class NoteLifecycleController {
         return false
       }
 
-      if (this.activeNote?.path === targetPath && !this.deletingPaths.has(targetPath)) {
+      if (
+        this.activeNote &&
+        samePath(this.activeNote.path, targetPath) &&
+        !this.isDeleting(targetPath)
+      ) {
         if (targetRev > this.savedRevision) {
           this.savedRevision = targetRev
         }
@@ -215,13 +271,13 @@ export class NoteLifecycleController {
     if (this.inFlightRename) {
       await this.inFlightRename
     }
-    if (!this.activeNote || this.deletingPaths.has(this.activeNote.path)) return true
+    if (!this.activeNote || this.isDeleting(this.activeNote.path)) return true
     if (this.inFlightSave) {
       const prevOk = await this.inFlightSave
       if (!prevOk) return false
       if (
         !this.activeNote ||
-        this.deletingPaths.has(this.activeNote.path) ||
+        this.isDeleting(this.activeNote.path) ||
         this.docRevision === this.savedRevision
       ) {
         return true
@@ -248,8 +304,8 @@ export class NoteLifecycleController {
     if (
       this.discardOnClose ||
       (this.activeNote &&
-        (this.deletingPaths.has(this.activeNote.path) ||
-          this.renamingPaths.has(this.activeNote.path)))
+        (this.isDeleting(this.activeNote.path) ||
+          this.isRenaming(this.activeNote.path)))
     ) {
       return
     }
@@ -260,22 +316,23 @@ export class NoteLifecycleController {
   }
 
   async renameNote(relPath: string, nextName: string): Promise<boolean> {
-    if (this.deletingPaths.has(relPath) || this.renamingPaths.has(relPath)) return false
+    if (this.isDeleting(relPath) || this.isRenaming(relPath)) return false
     const trimmed = nextName.trim()
     if (!trimmed) return false
 
-    const isRenamingActive = this.activeNote?.path === relPath
+    const isRenamingActive = Boolean(this.activeNote && samePath(this.activeNote.path, relPath))
     if (isRenamingActive && this.hasPendingSave()) {
       const saved = await this.flushSave()
       if (!saved) return false
     }
 
-    if (this.deletingPaths.has(relPath) || this.renamingPaths.has(relPath)) return false
-    if (this.activeNote?.path === relPath) {
+    if (this.isDeleting(relPath) || this.isRenaming(relPath)) return false
+    if (this.activeNote && samePath(this.activeNote.path, relPath)) {
       this.clearSaveTimer()
     }
 
-    this.renamingPaths.add(relPath)
+    const key = pathKey(relPath)
+    this.renamingPaths.add(key)
 
     const prevRename = this.inFlightRename
     let renameFailed = false
@@ -289,12 +346,12 @@ export class NoteLifecycleController {
         if (this.inFlightDelete) {
           await this.inFlightDelete
         }
-        if (this.activeNote?.path === relPath) {
+        if (this.activeNote && samePath(this.activeNote.path, relPath)) {
           this.clearSaveTimer()
         }
         const newPath = await this.api.renameFile(relPath, trimmed)
         this.bumpPathVersion(relPath)
-        if (this.activeNote?.path === relPath) {
+        if (this.activeNote && samePath(this.activeNote.path, relPath)) {
           this.openRequestSeq++
           this.activeNote = {
             ...this.activeNote,
@@ -307,7 +364,7 @@ export class NoteLifecycleController {
         renameFailed = true
         renameError = err
       } finally {
-        this.renamingPaths.delete(relPath)
+        this.renamingPaths.delete(key)
       }
     }
 
@@ -334,13 +391,14 @@ export class NoteLifecycleController {
   }
 
   async deleteNote(relPath: string): Promise<boolean> {
-    if (this.deletingPaths.has(relPath) || this.renamingPaths.has(relPath)) return false
+    if (this.isDeleting(relPath) || this.isRenaming(relPath)) return false
 
-    if (this.activeNote?.path === relPath) {
+    if (this.activeNote && samePath(this.activeNote.path, relPath)) {
       this.clearSaveTimer()
     }
 
-    this.deletingPaths.add(relPath)
+    const key = pathKey(relPath)
+    this.deletingPaths.add(key)
 
     const prevDelete = this.inFlightDelete
     let deleteFailed = false
@@ -357,13 +415,13 @@ export class NoteLifecycleController {
         if (this.inFlightSave) {
           await this.inFlightSave.catch(() => false)
         }
-        if (this.activeNote?.path === relPath) {
+        if (this.activeNote && samePath(this.activeNote.path, relPath)) {
           this.clearSaveTimer()
         }
         await this.api.deleteFile(relPath)
         // Invalidate any outstanding reads targeting this path, even when another note is active.
         this.bumpPathVersion(relPath)
-        if (this.activeNote?.path === relPath) {
+        if (this.activeNote && samePath(this.activeNote.path, relPath)) {
           this.activeDocSession++
           this.activeNote = null
           this.editorContent = ''
@@ -376,7 +434,7 @@ export class NoteLifecycleController {
         deleteFailed = true
         deleteError = err
       } finally {
-        this.deletingPaths.delete(relPath)
+        this.deletingPaths.delete(key)
       }
     }
 
@@ -389,9 +447,105 @@ export class NoteLifecycleController {
 
     if (deleteFailed) {
       this.api.onError?.(String(deleteError))
-      if (this.activeNote?.path === relPath && this.docRevision !== this.savedRevision) {
+      if (
+        this.activeNote &&
+        samePath(this.activeNote.path, relPath) &&
+        this.docRevision !== this.savedRevision
+      ) {
         void this.flushSave()
       }
+      return false
+    }
+
+    await this.api.onAfterMutate?.()
+    return true
+  }
+
+  async closeScope(
+    matches: (path: string) => boolean,
+    performClose: () => Promise<void>
+  ): Promise<boolean> {
+    this.closingMatchers.add(matches)
+    for (const p of this.openRequests.values()) {
+      if (matches(p)) {
+        this.bumpPathVersion(p)
+      }
+    }
+
+    const prevClose = this.inFlightClose
+    let closed = false
+    let closeError: unknown = null
+    let detachedNote: NoteDoc | null = null
+    let detachedContent = ''
+
+    const run = async () => {
+      try {
+        if (prevClose) {
+          await prevClose
+        }
+        if (this.inFlightDelete) {
+          await this.inFlightDelete
+        }
+        if (this.inFlightRename) {
+          await this.inFlightRename
+        }
+
+        while (this.activeNote && matches(this.activeNote.path)) {
+          if (this.hasPendingSave()) {
+            const saved = await this.flushSave()
+            if (!saved) {
+              return
+            }
+          } else {
+            break
+          }
+        }
+
+        if (this.activeNote && matches(this.activeNote.path)) {
+          this.clearSaveTimer()
+          detachedNote = this.activeNote
+          detachedContent = this.editorContent
+          this.bumpPathVersion(this.activeNote.path)
+          this.openRequestSeq++
+          this.activeDocSession++
+          this.activeNote = null
+          this.editorContent = ''
+          this.docRevision = 0
+          this.savedRevision = 0
+          this.saveState = 'saved'
+          this.emitState()
+        }
+
+        await performClose()
+        closed = true
+      } catch (err) {
+        closeError = err
+        if (detachedNote && this.activeNote === null) {
+          this.activeDocSession++
+          this.activeNote = detachedNote
+          this.editorContent = detachedContent
+          this.docRevision = 0
+          this.savedRevision = 0
+          this.saveState = 'saved'
+          this.emitState()
+        }
+      } finally {
+        this.closingMatchers.delete(matches)
+      }
+    }
+
+    const op = run()
+    this.inFlightClose = op
+    await op
+    if (this.inFlightClose === op) {
+      this.inFlightClose = null
+    }
+
+    if (closeError !== null) {
+      this.api.onError?.(String(closeError))
+      return false
+    }
+    if (!closed) {
       return false
     }
 

@@ -6,7 +6,21 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func newTestWorkspaceService(roots ...string) *WorkspaceService {
+	s := &WorkspaceService{
+		notes:      make(map[string]*indexedNote),
+		skipConfig: true,
+	}
+	for _, r := range roots {
+		if canon, err := canonicalPath(r); err == nil {
+			s.workspaces = append(s.workspaces, canon)
+		}
+	}
+	return s
+}
 
 func TestIsDialogCancelled(t *testing.T) {
 	if !isDialogCancelled(context.Canceled) {
@@ -28,28 +42,39 @@ func TestIsDialogCancelled(t *testing.T) {
 
 func TestResolvePathBlocksTraversalAndAllowsValidPaths(t *testing.T) {
 	root := t.TempDir()
-	svc := &WorkspaceService{
-		rootDir: root,
-		notes:   make(map[string]*indexedNote),
-	}
+	outside := t.TempDir()
+	svc := newTestWorkspaceService(root)
 
-	// Valid path
-	abs, rel, err := svc.resolvePath("notes/idea.md")
+	// Valid relative path
+	abs, key, wsRoot, isStandalone, err := svc.resolvePath("notes/idea.md")
 	if err != nil {
 		t.Fatalf("expected valid path, got error: %v", err)
 	}
-	if rel != "notes/idea.md" {
-		t.Fatalf("expected rel 'notes/idea.md', got %q", rel)
+	if isStandalone {
+		t.Fatal("expected workspace file not to be marked standalone")
+	}
+	if wsRoot == "" {
+		t.Fatal("expected workspace root to be returned")
 	}
 	if filepath.Dir(abs) != filepath.Join(root, "notes") {
 		t.Fatalf("unexpected abs path: %q", abs)
 	}
+	expectedKey, _ := canonicalPath(filepath.Join(root, "notes", "idea.md"))
+	if key != expectedKey {
+		t.Fatalf("expected key %q, got %q", expectedKey, key)
+	}
 
 	// Lexical traversal
 	for _, bad := range []string{"../outside.md", "notes/../../outside.md", "..", "."} {
-		if _, _, err := svc.resolvePath(bad); err == nil {
+		if _, _, _, _, err := svc.resolvePath(bad); err == nil {
 			t.Fatalf("expected traversal path %q to be rejected", bad)
 		}
+	}
+
+	// Unopened absolute path outside workspace
+	outsideFile := filepath.Join(outside, "nope.md")
+	if _, _, _, _, err := svc.resolvePath(outsideFile); err == nil {
+		t.Fatalf("expected unopened absolute path %q to be rejected", outsideFile)
 	}
 }
 
@@ -71,16 +96,16 @@ func TestResolvePathBlocksSymlinkEscape(t *testing.T) {
 		t.Skipf("directory symlinks unavailable in this environment: %v", err)
 	}
 
-	svc := &WorkspaceService{
-		rootDir: root,
-		notes:   make(map[string]*indexedNote),
-	}
+	svc := newTestWorkspaceService(root)
 
-	if _, _, err := svc.resolvePath("escape.md"); err == nil {
+	if _, _, _, _, err := svc.resolvePath("escape.md"); err == nil {
 		t.Fatal("expected file symlink escaping workspace to be rejected")
 	}
-	if _, _, err := svc.resolvePath("escape-dir/new.md"); err == nil {
+	if _, _, _, _, err := svc.resolvePath("escape-dir/new.md"); err == nil {
 		t.Fatal("expected new file under escaping directory symlink to be rejected")
+	}
+	if _, _, _, _, err := svc.resolvePath(linkFile); err == nil {
+		t.Fatal("expected absolute file symlink escaping workspace to be rejected")
 	}
 }
 
@@ -103,25 +128,25 @@ func TestReindexSkipsExternalSymlinks(t *testing.T) {
 		t.Skipf("symlinks unavailable in this environment: %v", err)
 	}
 
-	svc := &WorkspaceService{
-		rootDir: root,
-		notes:   make(map[string]*indexedNote),
-	}
+	svc := newTestWorkspaceService(root)
 	if err := svc.reindex(); err != nil {
 		t.Fatalf("reindex failed: %v", err)
 	}
 
-	if _, ok := svc.notes["inside.md"]; !ok {
-		t.Fatal("expected inside.md to be indexed")
+	insideKey, _ := canonicalPath(insideFile)
+	escapeKey, _ := canonicalPath(linkFile)
+
+	if _, ok := svc.notes[insideKey]; !ok {
+		t.Fatalf("expected %q to be indexed", insideKey)
 	}
-	if _, ok := svc.notes["escape.md"]; ok {
-		t.Fatal("expected external symlink escape.md NOT to be indexed")
+	if _, ok := svc.notes[escapeKey]; ok {
+		t.Fatalf("expected external symlink %q NOT to be indexed", escapeKey)
 	}
 	if hits := svc.Search("Confidential", ""); len(hits) != 0 {
 		t.Fatalf("expected external symlink content not to appear in search, got %d hits", len(hits))
 	}
 	for _, tc := range svc.GetTags() {
-		if tc.Tag == "#secret-tag" {
+		if tc.Tag == "secret-tag" {
 			t.Fatal("expected external symlink tag not to appear in tags")
 		}
 	}
@@ -134,10 +159,7 @@ func TestSaveFileIgnoredWhenDiscarding(t *testing.T) {
 		t.Fatalf("failed to seed note: %v", err)
 	}
 
-	svc := &WorkspaceService{
-		rootDir: root,
-		notes:   make(map[string]*indexedNote),
-	}
+	svc := newTestWorkspaceService(root)
 	svc.SetDiscarding(true)
 
 	if err := svc.SaveFile("note.md", "should-not-write"); err != nil {
@@ -150,5 +172,588 @@ func TestSaveFileIgnoredWhenDiscarding(t *testing.T) {
 	}
 	if string(raw) != "original" {
 		t.Fatalf("expected original content to remain untouched, got %q", string(raw))
+	}
+}
+
+func TestMultipleWorkspacesLifecycleAndSearch(t *testing.T) {
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(ws1, "alpha.md"), []byte("# Alpha Note\nShared keyword #shared #ws1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws2, "beta.md"), []byte("# Beta Note\nShared keyword #shared #ws2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	c1, err := svc.AddWorkspace(ws1)
+	if err != nil {
+		t.Fatalf("AddWorkspace ws1 failed: %v", err)
+	}
+	c2, err := svc.AddWorkspace(ws2)
+	if err != nil {
+		t.Fatalf("AddWorkspace ws2 failed: %v", err)
+	}
+	// Adding duplicate workspace should not duplicate it.
+	if _, err := svc.AddWorkspace(ws1); err != nil {
+		t.Fatalf("duplicate AddWorkspace failed: %v", err)
+	}
+
+	roots, err := svc.GetWorkspaces()
+	if err != nil {
+		t.Fatalf("GetWorkspaces failed: %v", err)
+	}
+	if len(roots) != 2 {
+		t.Fatalf("expected 2 workspaces, got %d", len(roots))
+	}
+
+	// Unified search across both workspaces
+	hits := svc.Search("Shared keyword", "")
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 search hits across workspaces, got %d", len(hits))
+	}
+
+	// Unified tags across both workspaces
+	tags := svc.GetTags()
+	tagCounts := make(map[string]int)
+	for _, tc := range tags {
+		tagCounts[tc.Tag] = tc.Count
+	}
+	if tagCounts["shared"] != 2 || tagCounts["ws1"] != 1 || tagCounts["ws2"] != 1 {
+		t.Fatalf("unexpected tag counts: %+v", tagCounts)
+	}
+
+	// Create a new file specifically in ws2
+	createdPath, err := svc.CreateFile(c2, "gamma")
+	if err != nil {
+		t.Fatalf("CreateFile in ws2 failed: %v", err)
+	}
+	doc, err := svc.ReadFile(createdPath)
+	if err != nil {
+		t.Fatalf("ReadFile created note failed: %v", err)
+	}
+	if doc.WorkspacePath != c2 || doc.RelPath != "gamma.md" || doc.IsStandalone {
+		t.Fatalf("unexpected NoteDocument metadata: %+v", doc)
+	}
+
+	// Remove ws1 without deleting its files on disk
+	if err := svc.RemoveWorkspace(c1); err != nil {
+		t.Fatalf("RemoveWorkspace failed: %v", err)
+	}
+	roots, _ = svc.GetWorkspaces()
+	if len(roots) != 1 || !samePath(roots[0].Path, c2) {
+		t.Fatalf("expected only ws2 remaining, got %+v", roots)
+	}
+	if _, err := os.Stat(filepath.Join(ws1, "alpha.md")); err != nil {
+		t.Fatal("expected ws1 files to remain on disk after RemoveWorkspace")
+	}
+	// Reading a file from removed workspace should now be rejected
+	if _, err := svc.ReadFile(filepath.Join(ws1, "alpha.md")); err == nil {
+		t.Fatal("expected ReadFile on removed workspace to fail")
+	}
+}
+
+func TestStandaloneFilesLifecycleAndDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	ws := t.TempDir()
+
+	standalonePath := filepath.Join(dir, "scratch.md")
+	if err := os.WriteFile(standalonePath, []byte("# Scratch\nSolo note #solo"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wsFile := filepath.Join(ws, "inside.md")
+	if err := os.WriteFile(wsFile, []byte("# Inside\nWorkspace note #ws"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+
+	// Open standalone file without any workspace open
+	opened, err := svc.OpenStandaloneFile(standalonePath)
+	if err != nil {
+		t.Fatalf("OpenStandaloneFile failed: %v", err)
+	}
+	openList := svc.GetOpenFiles()
+	if len(openList) != 1 || openList[0].Path != opened || !openList[0].IsStandalone {
+		t.Fatalf("unexpected open files list: %+v", openList)
+	}
+
+	// Read, edit, save, search, and tag standalone file
+	doc, err := svc.ReadFile(opened)
+	if err != nil {
+		t.Fatalf("ReadFile standalone failed: %v", err)
+	}
+	if !doc.IsStandalone || doc.Title != "Scratch" {
+		t.Fatalf("unexpected standalone doc: %+v", doc)
+	}
+	if err := svc.SaveFile(opened, "# Scratch Updated\nEdited body #solo #updated"); err != nil {
+		t.Fatalf("SaveFile standalone failed: %v", err)
+	}
+	if hits := svc.Search("Edited body", "updated"); len(hits) != 1 || !hits[0].IsStandalone {
+		t.Fatalf("expected standalone search hit, got %+v", hits)
+	}
+
+	// Rename standalone file (must reject path separators)
+	if _, err := svc.RenameFile(opened, "../escape.md"); err == nil {
+		t.Fatal("expected rename with path separator to fail")
+	}
+	renamed, err := svc.RenameFile(opened, "renamed-scratch.md")
+	if err != nil {
+		t.Fatalf("RenameFile standalone failed: %v", err)
+	}
+	openList = svc.GetOpenFiles()
+	if len(openList) != 1 || openList[0].Path != renamed {
+		t.Fatalf("expected open files list to update after rename, got %+v", openList)
+	}
+
+	// Close standalone file without deleting it on disk
+	if err := svc.CloseStandaloneFile(renamed); err != nil {
+		t.Fatalf("CloseStandaloneFile failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 0 {
+		t.Fatal("expected open files to be empty after CloseStandaloneFile")
+	}
+	if _, err := os.Stat(osPath(renamed)); err != nil {
+		t.Fatal("expected closed standalone file to remain on disk")
+	}
+	if _, err := svc.ReadFile(renamed); err == nil {
+		t.Fatal("expected ReadFile on closed standalone file to be rejected")
+	}
+
+	// Re-open standalone file inside a folder, then add that folder as workspace -> should fold into workspace
+	wsFileOpened, err := svc.OpenStandaloneFile(wsFile)
+	if err != nil {
+		t.Fatalf("OpenStandaloneFile wsFile failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 1 {
+		t.Fatalf("expected 1 open file before adding workspace, got %d", len(svc.GetOpenFiles()))
+	}
+	if _, err := svc.AddWorkspace(ws); err != nil {
+		t.Fatalf("AddWorkspace failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 0 {
+		t.Fatalf("expected standalone file covered by added workspace to be pruned, got %+v", svc.GetOpenFiles())
+	}
+	// Opening a file that is already inside an open workspace should not add it to openFiles
+	if _, err := svc.OpenStandaloneFile(wsFile); err != nil {
+		t.Fatalf("OpenStandaloneFile inside workspace failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 0 {
+		t.Fatalf("expected file inside open workspace not to be duplicated in openFiles, got %+v", svc.GetOpenFiles())
+	}
+	if _, err := svc.ReadFile(wsFileOpened); err != nil {
+		t.Fatalf("expected file inside workspace to remain readable: %v", err)
+	}
+}
+
+func TestOpenStartupArgs(t *testing.T) {
+	ws := t.TempDir()
+	fileDir := t.TempDir()
+	soloFile := filepath.Join(fileDir, "cli-note.md")
+	if err := os.WriteFile(soloFile, []byte("# CLI Note\nHello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	svc.OpenStartupArgs([]string{"--some-flag", ws, soloFile})
+
+	roots, _ := svc.GetWorkspaces()
+	if len(roots) != 1 {
+		t.Fatalf("expected 1 workspace from startup args, got %d", len(roots))
+	}
+	expectedSolo, _ := canonicalPath(soloFile)
+	initial := svc.GetInitialNote()
+	if !samePath(initial, expectedSolo) {
+		t.Fatalf("expected initial note %q, got %q", expectedSolo, initial)
+	}
+	if second := svc.GetInitialNote(); second != "" {
+		t.Fatalf("expected GetInitialNote to clear after first call, got %q", second)
+	}
+}
+
+func TestRenamedStandaloneFileReceivesWatcherUpdates(t *testing.T) {
+	dir := t.TempDir()
+	origPath := filepath.Join(dir, "solo.md")
+	if err := os.WriteFile(origPath, []byte("# Solo\nInitial content #initial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	defer func() {
+		svc.mu.Lock()
+		if svc.stopWatch != nil {
+			close(svc.stopWatch)
+			svc.stopWatch = nil
+		}
+		if svc.watcher != nil {
+			_ = svc.watcher.Close()
+			svc.watcher = nil
+		}
+		svc.mu.Unlock()
+	}()
+
+	opened, err := svc.OpenStandaloneFile(origPath)
+	if err != nil {
+		t.Fatalf("OpenStandaloneFile failed: %v", err)
+	}
+
+	renamed, err := svc.RenameFile(opened, "solo-renamed.md")
+	if err != nil {
+		t.Fatalf("RenameFile failed: %v", err)
+	}
+
+	// Simulate an external edit to the renamed standalone file on disk.
+	if err := os.WriteFile(osPath(renamed), []byte("# Solo Renamed\nExternal update #external-watch"), 0o644); err != nil {
+		t.Fatalf("external WriteFile failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if hits := svc.Search("External update", "external-watch"); len(hits) == 1 && samePath(hits[0].Path, renamed) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("expected watcher to reindex external edit to renamed standalone file")
+}
+
+func TestNonMarkdownAndIgnoredFilesStayInOpenFiles(t *testing.T) {
+	ws := t.TempDir()
+	hiddenDir := filepath.Join(ws, ".hidden")
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	visibleMd := filepath.Join(ws, "visible.md")
+	txtFile := filepath.Join(ws, "notes.txt")
+	hiddenMd := filepath.Join(hiddenDir, "secret.md")
+
+	if err := os.WriteFile(visibleMd, []byte("# Visible\nWorkspace note"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txtFile, []byte("Plain text notes #txt-tag"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hiddenMd, []byte("# Hidden\nHidden note #hidden-tag"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	wsCanon, err := svc.AddWorkspace(ws)
+	if err != nil {
+		t.Fatalf("AddWorkspace failed: %v", err)
+	}
+
+	// Opening non-Markdown and ignored-dir files inside an open workspace must keep them in OpenFiles.
+	openedTxt, err := svc.OpenStandaloneFile(txtFile)
+	if err != nil {
+		t.Fatalf("OpenStandaloneFile txt failed: %v", err)
+	}
+	openedHidden, err := svc.OpenStandaloneFile(hiddenMd)
+	if err != nil {
+		t.Fatalf("OpenStandaloneFile hidden md failed: %v", err)
+	}
+
+	openList := svc.GetOpenFiles()
+	if len(openList) != 2 {
+		t.Fatalf("expected 2 standalone open files (txt + hidden md), got %+v", openList)
+	}
+
+	docTxt, err := svc.ReadFile(openedTxt)
+	if err != nil || !docTxt.IsStandalone {
+		t.Fatalf("expected txt file to be readable as standalone, got doc=%+v err=%v", docTxt, err)
+	}
+	docHidden, err := svc.ReadFile(openedHidden)
+	if err != nil || !docHidden.IsStandalone {
+		t.Fatalf("expected hidden md file to be readable as standalone, got doc=%+v err=%v", docHidden, err)
+	}
+
+	// Removing the workspace must leave explicitly opened non-tree files in OpenFiles and readable.
+	if err := svc.RemoveWorkspace(wsCanon); err != nil {
+		t.Fatalf("RemoveWorkspace failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 2 {
+		t.Fatalf("expected both standalone files to remain open after removing workspace, got %+v", svc.GetOpenFiles())
+	}
+	if _, err := svc.ReadFile(openedTxt); err != nil {
+		t.Fatalf("expected txt file to remain readable after removing workspace: %v", err)
+	}
+
+	// Re-adding the workspace should NOT prune txtFile or hiddenMd, while visibleMd should be pruned.
+	if _, err := svc.OpenStandaloneFile(visibleMd); err != nil {
+		t.Fatalf("OpenStandaloneFile visibleMd failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 3 {
+		t.Fatalf("expected 3 standalone files before re-adding workspace, got %d", len(svc.GetOpenFiles()))
+	}
+	if _, err := svc.AddWorkspace(ws); err != nil {
+		t.Fatalf("re-AddWorkspace failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 2 {
+		t.Fatalf("expected only visible.md to be pruned when re-adding workspace, got %+v", svc.GetOpenFiles())
+	}
+}
+
+func TestStandaloneFileReplacedBySymlinkBlocked(t *testing.T) {
+	dir := t.TempDir()
+	otherDir := t.TempDir()
+
+	soloPath := filepath.Join(dir, "solo.md")
+	secretPath := filepath.Join(otherDir, "secret.md")
+	if err := os.WriteFile(soloPath, []byte("# Solo\nOriginal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secretPath, []byte("DO NOT OVERWRITE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	opened, err := svc.OpenStandaloneFile(soloPath)
+	if err != nil {
+		t.Fatalf("OpenStandaloneFile failed: %v", err)
+	}
+
+	// Replace the opened standalone file with a symlink to an unrelated file.
+	if err := os.Remove(soloPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretPath, soloPath); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+
+	if err := svc.SaveFile(opened, "corrupted"); err == nil {
+		t.Fatal("expected SaveFile to reject standalone file replaced with symlink")
+	}
+	if _, err := svc.ReadFile(opened); err == nil {
+		t.Fatal("expected ReadFile to reject standalone file replaced with symlink")
+	}
+
+	raw, err := os.ReadFile(secretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "DO NOT OVERWRITE" {
+		t.Fatalf("unrelated symlink target was modified: %q", string(raw))
+	}
+}
+
+func TestRejectsBinaryAndInvalidUTF8Files(t *testing.T) {
+	dir := t.TempDir()
+	ws := t.TempDir()
+
+	nulFile := filepath.Join(dir, "image.png")
+	if err := os.WriteFile(nulFile, []byte{0x89, 'P', 'N', 'G', 0x00, 0x01, 0x02}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badUTF8File := filepath.Join(dir, "latin1.txt")
+	if err := os.WriteFile(badUTF8File, []byte{0xff, 0xfe, 'a', 'b'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badWsMd := filepath.Join(ws, "corrupt.md")
+	if err := os.WriteFile(badWsMd, []byte{0x00, 0xff, 'x'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService(ws)
+
+	if _, err := svc.OpenStandaloneFile(nulFile); err == nil {
+		t.Fatal("expected binary file with NUL bytes to be rejected by OpenStandaloneFile")
+	}
+	if _, err := svc.OpenStandaloneFile(badUTF8File); err == nil {
+		t.Fatal("expected invalid UTF-8 file to be rejected by OpenStandaloneFile")
+	}
+	if len(svc.GetOpenFiles()) != 0 {
+		t.Fatalf("expected rejected binary files not to be added to openFiles, got %+v", svc.GetOpenFiles())
+	}
+	if _, err := svc.ReadFile(badWsMd); err == nil {
+		t.Fatal("expected ReadFile to reject binary file inside workspace")
+	}
+}
+
+func TestRenamingStandaloneFileIntoWorkspaceTransfersOwnership(t *testing.T) {
+	ws := t.TempDir()
+	draftTxt := filepath.Join(ws, "draft.txt")
+	if err := os.WriteFile(draftTxt, []byte("# Draft\nHello #draft"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	wsCanon, err := svc.AddWorkspace(ws)
+	if err != nil {
+		t.Fatalf("AddWorkspace failed: %v", err)
+	}
+
+	opened, err := svc.OpenStandaloneFile(draftTxt)
+	if err != nil {
+		t.Fatalf("OpenStandaloneFile failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 1 {
+		t.Fatalf("expected draft.txt in openFiles, got %+v", svc.GetOpenFiles())
+	}
+
+	// Rename draft.txt -> draft.md; it is now visible in ws tree and must leave openFiles.
+	renamed, err := svc.RenameFile(opened, "draft.md")
+	if err != nil {
+		t.Fatalf("RenameFile failed: %v", err)
+	}
+	if len(svc.GetOpenFiles()) != 0 {
+		t.Fatalf("expected renamed draft.md to be removed from openFiles, got %+v", svc.GetOpenFiles())
+	}
+
+	doc, err := svc.ReadFile(renamed)
+	if err != nil {
+		t.Fatalf("ReadFile renamed note failed: %v", err)
+	}
+	if doc.IsStandalone || !samePath(doc.WorkspacePath, wsCanon) || doc.RelPath != "draft.md" {
+		t.Fatalf("expected renamed note to be workspace-owned, got %+v", doc)
+	}
+}
+
+func TestLoadFromConfigRejectsSymlinkSwappedWhileClosed(t *testing.T) {
+	dir := t.TempDir()
+	otherDir := t.TempDir()
+
+	soloPath := filepath.Join(dir, "solo.md")
+	secretPath := filepath.Join(otherDir, "secret.md")
+	if err := os.WriteFile(soloPath, []byte("# Solo\nOriginal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secretPath, []byte("# Secret\nPrivate"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	canonSolo, err := canonicalPath(soloPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realSolo, err := filepath.EvalSymlinks(soloPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate replacing solo.md with a symlink to secret.md while Bergamot is closed.
+	if err := os.Remove(soloPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretPath, soloPath); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+
+	// 1. Config with persisted target must reject the swapped symlink on startup.
+	restarted := newTestWorkspaceService()
+	restarted.loadFromConfig(appConfig{
+		OpenFiles:       []string{canonSolo},
+		OpenFileTargets: map[string]string{canonSolo: filepath.Clean(realSolo)},
+	})
+	if len(restarted.GetOpenFiles()) != 0 {
+		t.Fatalf("expected symlink-swapped file to be rejected on startup, got %+v", restarted.GetOpenFiles())
+	}
+	if _, err := restarted.ReadFile(canonSolo); err == nil {
+		t.Fatal("expected rejected symlink-swapped file not to be readable")
+	}
+
+	// 2. Legacy config without OpenFileTargets must also not auto-trust a symlink.
+	legacy := newTestWorkspaceService()
+	legacy.loadFromConfig(appConfig{
+		OpenFiles: []string{canonSolo},
+	})
+	if len(legacy.GetOpenFiles()) != 0 {
+		t.Fatalf("expected legacy config not to auto-trust symlink on startup, got %+v", legacy.GetOpenFiles())
+	}
+}
+
+func TestStaleReindexSnapshotDoesNotOverwriteNewerMutations(t *testing.T) {
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+
+	note1 := filepath.Join(ws1, "one.md")
+	note2 := filepath.Join(ws2, "two.md")
+	if err := os.WriteFile(note1, []byte("# One\nOld body #old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(note2, []byte("# Two\nWS2 body #ws2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	c1, err := svc.AddWorkspace(ws1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := svc.AddWorkspace(ws2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture an index snapshot before mutations occur (simulating an in-flight fsnotify reindex).
+	svc.mu.RLock()
+	staleEpoch := svc.indexEpoch
+	staleWorkspaces := append([]string(nil), svc.workspaces...)
+	staleOpenFiles := append([]string(nil), svc.openFiles...)
+	staleTargets := make(map[string]string, len(svc.openFileTargets))
+	for k, v := range svc.openFileTargets {
+		staleTargets[k] = v
+	}
+	svc.mu.RUnlock()
+	staleSnapshot := buildIndexSnapshot(staleWorkspaces, staleOpenFiles, staleTargets)
+
+	// Perform newer mutations: save updated content in ws1 and remove ws2.
+	if err := svc.SaveFile(note1, "# One\nFresh saved body #fresh"); err != nil {
+		t.Fatalf("SaveFile failed: %v", err)
+	}
+	if err := svc.RemoveWorkspace(c2); err != nil {
+		t.Fatalf("RemoveWorkspace failed: %v", err)
+	}
+
+	// Late stale reindex snapshot must be rejected and leave newer state intact.
+	if committed := svc.commitIndexSnapshot(staleEpoch, staleSnapshot); committed {
+		t.Fatal("expected stale reindex snapshot to be rejected")
+	}
+
+	if hits := svc.Search("Fresh saved body", "fresh"); len(hits) != 1 {
+		t.Fatalf("expected newer saved content to remain indexed, got %+v", hits)
+	}
+	if hits := svc.Search("WS2 body", "ws2"); len(hits) != 0 {
+		t.Fatalf("expected removed workspace notes not to be restored, got %+v", hits)
+	}
+	_ = c1
+}
+
+func TestReindexRetriesAfterConcurrentMutation(t *testing.T) {
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+
+	note1 := filepath.Join(ws1, "one.md")
+	note2 := filepath.Join(ws2, "two.md")
+	if err := os.WriteFile(note1, []byte("# One\nInitial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(note2, []byte("# Two\nNew workspace note #ws2-added"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	if _, err := svc.AddWorkspace(ws1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run SaveFile concurrently while adding ws2 to exercise reindex retry on epoch contention.
+	done := make(chan error, 1)
+	go func() {
+		done <- svc.SaveFile(note1, "# One\nConcurrent save #concurrent-save")
+	}()
+	if _, err := svc.AddWorkspace(ws2); err != nil {
+		t.Fatalf("AddWorkspace ws2 failed: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("concurrent SaveFile failed: %v", err)
+	}
+
+	if hits := svc.Search("Concurrent save", "concurrent-save"); len(hits) != 1 {
+		t.Fatalf("expected concurrent save to be indexed, got %+v", hits)
+	}
+	if hits := svc.Search("New workspace note", "ws2-added"); len(hits) != 1 {
+		t.Fatalf("expected newly added workspace note to be indexed after retry, got %+v", hits)
 	}
 }

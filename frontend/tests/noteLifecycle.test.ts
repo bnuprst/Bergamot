@@ -329,3 +329,290 @@ test('renaming an inactive note blocks opening it while pending so edits never r
   assert.deepEqual(saved, [{ path: 'a.md', content: 'edit on a' }])
   assert.equal(saved.some((s) => s.path === 'b.md'), false)
 })
+
+test('closeScope flushes pending edits, detaches active note before close RPC, and blocks reopening', async () => {
+  const closeStarted = deferred<void>()
+  const closeGate = deferred<void>()
+  const saved: Array<{ path: string; content: string }> = []
+  let readCount = 0
+  let activeAtCloseStart: string | null = 'not-called'
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 500,
+    readFile: async (p) => {
+      readCount++
+      return makeDoc(p, 'initial')
+    },
+    saveFile: async (path, content) => {
+      saved.push({ path, content })
+    },
+    renameFile: async (_old, next) => next,
+    deleteFile: async () => {},
+  })
+
+  await controller.openNote('D:/ws/note.md')
+  controller.onEditorChange('unsaved edit before close')
+
+  const closePromise = controller.closeScope(
+    (p) => p.startsWith('D:/ws/'),
+    async () => {
+      activeAtCloseStart = controller.getState().activeNote?.path ?? null
+      closeStarted.resolve()
+      await closeGate.promise
+    }
+  )
+
+  await closeStarted.promise
+
+  // Active note must already be detached before performClose finishes so edits cannot race with close.
+  assert.equal(activeAtCloseStart, null)
+  assert.equal(controller.getState().activeNote, null)
+  assert.deepEqual(saved, [{ path: 'D:/ws/note.md', content: 'unsaved edit before close' }])
+
+  // Attempting to open another note in the closing scope while close is in flight must be ignored.
+  const readsBefore = readCount
+  await controller.openNote('D:/ws/other.md')
+  assert.equal(readCount, readsBefore)
+
+  closeGate.resolve()
+  const ok = await closePromise
+  assert.equal(ok, true)
+  assert.equal(controller.getState().activeNote, null)
+})
+
+test('closeScope aborts without detaching when flushing pending edits fails', async () => {
+  let closeCalled = false
+  const errors: string[] = []
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 500,
+    readFile: async (p) => makeDoc(p, 'initial'),
+    saveFile: async () => {
+      throw new Error('disk full')
+    },
+    renameFile: async (_old, next) => next,
+    deleteFile: async () => {},
+    onError: (msg) => errors.push(msg),
+  })
+
+  await controller.openNote('D:/ws/note.md')
+  controller.onEditorChange('important unsaved edit')
+
+  const ok = await controller.closeScope(
+    (p) => p === 'D:/ws/note.md',
+    async () => {
+      closeCalled = true
+    }
+  )
+
+  assert.equal(ok, false)
+  assert.equal(closeCalled, false)
+  assert.equal(controller.getState().activeNote?.path, 'D:/ws/note.md')
+  assert.equal(controller.getState().editorContent, 'important unsaved edit')
+  assert.equal(controller.getState().saveState, 'dirty')
+  assert.match(errors[0] ?? '', /disk full/)
+})
+
+test('closeScope restores detached note if close RPC fails', async () => {
+  const errors: string[] = []
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 500,
+    readFile: async (p) => makeDoc(p, 'saved body'),
+    saveFile: async () => {},
+    renameFile: async (_old, next) => next,
+    deleteFile: async () => {},
+    onError: (msg) => errors.push(msg),
+  })
+
+  await controller.openNote('D:/ws/note.md')
+
+  const ok = await controller.closeScope(
+    (p) => p === 'D:/ws/note.md',
+    async () => {
+      throw new Error('backend close failed')
+    }
+  )
+
+  assert.equal(ok, false)
+  assert.equal(controller.getState().activeNote?.path, 'D:/ws/note.md')
+  assert.equal(controller.getState().editorContent, 'saved body')
+  assert.match(errors[0] ?? '', /backend close failed/)
+})
+
+test('closeScope invalidates an in-flight openNote targeting the closing scope', async () => {
+  const readBGate = deferred<NoteDoc>()
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 500,
+    readFile: (p) => {
+      if (p === 'D:/ws2/b.md') return readBGate.promise
+      return Promise.resolve(makeDoc(p, `content of ${p}`))
+    },
+    saveFile: async () => {},
+    renameFile: async (_old, next) => next,
+    deleteFile: async () => {},
+  })
+
+  await controller.openNote('D:/ws1/a.md')
+  const openBPromise = controller.openNote('D:/ws2/b.md')
+
+  const closed = await controller.closeScope(
+    (p) => p.startsWith('D:/ws2/'),
+    async () => {}
+  )
+  assert.equal(closed, true)
+
+  // Resolving the stale read after closeScope completes must NOT open D:/ws2/b.md.
+  readBGate.resolve(makeDoc('D:/ws2/b.md', 'stale content'))
+  await openBPromise
+
+  assert.equal(controller.getState().activeNote?.path, 'D:/ws1/a.md')
+})
+
+test('syncActiveNoteMetadata updates ownership without losing unsaved edits', async () => {
+  const saved: Array<{ path: string; content: string }> = []
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 500,
+    readFile: async (p) => ({
+      ...makeDoc(p, 'initial'),
+      isStandalone: true,
+      workspacePath: '',
+      workspaceName: '',
+    }),
+    saveFile: async (path, content) => {
+      saved.push({ path, content })
+    },
+    renameFile: async (_old, next) => next,
+    deleteFile: async () => {},
+  })
+
+  await controller.openNote('D:/ws/foo.md')
+  controller.onEditorChange('unsaved text')
+
+  controller.syncActiveNoteMetadata(() => ({
+    isStandalone: false,
+    workspacePath: 'D:/ws',
+    workspaceName: 'ws',
+    relPath: 'foo.md',
+  }))
+
+  const state = controller.getState()
+  assert.equal(state.activeNote?.isStandalone, false)
+  assert.equal(state.activeNote?.workspacePath, 'D:/ws')
+  assert.equal(state.activeNote?.relPath, 'foo.md')
+  assert.equal(state.editorContent, 'unsaved text')
+  assert.equal(state.saveState, 'dirty')
+  assert.equal(controller.hasPendingSave(), true)
+
+  const ok = await controller.flushSave()
+  assert.equal(ok, true)
+  assert.deepEqual(saved, [{ path: 'D:/ws/foo.md', content: 'unsaved text' }])
+})
+
+test('Windows path casing differences still match active note during rename and delete', async () => {
+  const saved: Array<{ path: string; content: string }> = []
+  let deletedPath = ''
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 25,
+    readFile: async (p) => makeDoc(p, 'initial'),
+    saveFile: async (path, content) => {
+      saved.push({ path, content })
+    },
+    renameFile: async (_old, next) => `D:/Notes/Work/${next}`,
+    deleteFile: async (p) => {
+      deletedPath = p
+    },
+  })
+
+  // Opened via CLI with lowercase drive/folder casing
+  await controller.openNote('d:/notes/work/idea.md')
+  assert.equal(controller.getState().activeNote?.path, 'd:/notes/work/idea.md')
+
+  // Renamed from sidebar using canonical uppercase casing
+  const renamed = await controller.renameNote('D:/Notes/Work/Idea.md', 'renamed.md')
+  assert.equal(renamed, true)
+  assert.equal(controller.getState().activeNote?.path, 'D:/Notes/Work/renamed.md')
+
+  // Edit active note, then delete using different casing -> autosave must be cancelled and activeNote cleared
+  controller.onEditorChange('unsaved edit before delete')
+  const deleted = await controller.deleteNote('d:/notes/work/RENAMED.MD')
+  assert.equal(deleted, true)
+  assert.equal(deletedPath, 'd:/notes/work/RENAMED.MD')
+  assert.equal(controller.getState().activeNote, null)
+
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(saved.length, 0)
+})
+
+test('rapidly closing nested parent and child workspaces reevaluates ownership and flushes/detaches active note', async () => {
+  const parentGate = deferred<void>()
+  const saved: Array<{ path: string; content: string }> = []
+  let openWorkspaces = ['/notes', '/notes/child']
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 500,
+    readFile: async (p) => makeDoc(p, 'initial'),
+    saveFile: async (path, content) => {
+      saved.push({ path, content })
+    },
+    renameFile: async (_old, next) => next,
+    deleteFile: async () => {},
+  })
+
+  await controller.openNote('/notes/child/doc.md')
+  controller.onEditorChange('unsaved child edit')
+
+  const makeMatcher = (wsPath: string) => (notePath: string) => {
+    if (!notePath.startsWith(`${wsPath}/`)) return false
+    const remaining = openWorkspaces.filter((w) => w !== wsPath)
+    return !remaining.some((w) => notePath.startsWith(`${w}/`))
+  }
+
+  // Queue parent close and immediately queue child close before parent close finishes.
+  const closeParent = controller.closeScope(makeMatcher('/notes'), async () => {
+    await parentGate.promise
+    openWorkspaces = openWorkspaces.filter((w) => w !== '/notes')
+  })
+  const closeChild = controller.closeScope(makeMatcher('/notes/child'), async () => {
+    openWorkspaces = openWorkspaces.filter((w) => w !== '/notes/child')
+  })
+
+  parentGate.resolve()
+  const [okParent, okChild] = await Promise.all([closeParent, closeChild])
+
+  assert.equal(okParent, true)
+  assert.equal(okChild, true)
+  assert.deepEqual(saved, [{ path: '/notes/child/doc.md', content: 'unsaved child edit' }])
+  assert.equal(controller.getState().activeNote, null)
+})
+
+test('Unix paths containing backslashes remain distinct from slash-separated paths on delete', async () => {
+  const saved: Array<{ path: string; content: string }> = []
+
+  const controller = new NoteLifecycleController({
+    autosaveDelayMs: 500,
+    readFile: async (p) => makeDoc(p, 'initial'),
+    saveFile: async (path, content) => {
+      saved.push({ path, content })
+    },
+    renameFile: async (_old, next) => next,
+    deleteFile: async () => {},
+  })
+
+  await controller.openNote('/notes/a\\b.md')
+  controller.onEditorChange('unsaved edits on backslash file')
+
+  // Deleting /notes/a/b.md must NOT affect active /notes/a\b.md or its unsaved edits.
+  const deleted = await controller.deleteNote('/notes/a/b.md')
+  assert.equal(deleted, true)
+  assert.equal(controller.getState().activeNote?.path, '/notes/a\\b.md')
+  assert.equal(controller.getState().editorContent, 'unsaved edits on backslash file')
+  assert.equal(controller.getState().saveState, 'dirty')
+
+  const ok = await controller.flushSave()
+  assert.equal(ok, true)
+  assert.deepEqual(saved, [{ path: '/notes/a\\b.md', content: 'unsaved edits on backslash file' }])
+})

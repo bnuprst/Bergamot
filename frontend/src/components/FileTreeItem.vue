@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import type { FileNode } from '../../bindings/bergamot/models'
+import { samePath } from '../pathUtils'
 
 const props = defineProps<{
   node: FileNode
@@ -31,7 +32,7 @@ function onClick() {
   <div class="tree-node">
     <div
       class="tree-row"
-      :class="{ active: !node.isDir && activePath === node.path, dir: node.isDir }"
+      :class="{ active: !node.isDir && activePath && samePath(activePath, node.path), dir: node.isDir }"
       :style="{ paddingLeft: `${10 + level * 14}px` }"
       @click="onClick"
     >

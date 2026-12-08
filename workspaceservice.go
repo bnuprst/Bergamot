@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,36 +10,51 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
-// FileNode represents a folder or Markdown file in the workspace tree.
+// FileNode represents a folder or Markdown file in a workspace tree or standalone open file list.
 type FileNode struct {
+	Name         string     `json:"name"`
+	Path         string     `json:"path"`                   // Canonical slash-separated absolute path
+	RelPath      string     `json:"relPath,omitempty"`      // Relative slash-separated path within workspace
+	IsDir        bool       `json:"isDir"`
+	IsStandalone bool       `json:"isStandalone,omitempty"` // True for individually opened files
+	Title        string     `json:"title,omitempty"`
+	Tags         []string   `json:"tags,omitempty"`
+	ModTime      int64      `json:"modTime"`
+	Children     []FileNode `json:"children,omitempty"`
+}
+
+// WorkspaceRoot represents an open workspace directory and its file tree.
+type WorkspaceRoot struct {
+	Path     string     `json:"path"`
 	Name     string     `json:"name"`
-	Path     string     `json:"path"` // Relative slash-separated path
-	IsDir    bool       `json:"isDir"`
-	Title    string     `json:"title,omitempty"`
-	Tags     []string   `json:"tags,omitempty"`
-	ModTime  int64      `json:"modTime"`
-	Children []FileNode `json:"children,omitempty"`
+	Children []FileNode `json:"children"`
 }
 
 // NoteDocument is the payload returned when opening a Markdown file.
 type NoteDocument struct {
-	Path      string   `json:"path"`
-	Name      string   `json:"name"`
-	Title     string   `json:"title"`
-	Content   string   `json:"content"`
-	Tags      []string `json:"tags"`
-	WordCount int      `json:"wordCount"`
-	ModTime   int64    `json:"modTime"`
+	Path          string   `json:"path"`
+	RelPath       string   `json:"relPath,omitempty"`
+	WorkspacePath string   `json:"workspacePath,omitempty"`
+	WorkspaceName string   `json:"workspaceName,omitempty"`
+	IsStandalone  bool     `json:"isStandalone,omitempty"`
+	Name          string   `json:"name"`
+	Title         string   `json:"title"`
+	Content       string   `json:"content"`
+	Tags          []string `json:"tags"`
+	WordCount     int      `json:"wordCount"`
+	ModTime       int64    `json:"modTime"`
 }
 
 // TagCount represents a tag and how many notes contain it.
@@ -49,54 +65,146 @@ type TagCount struct {
 
 // SearchResult represents a matched note in full-text / tag search.
 type SearchResult struct {
-	Path    string   `json:"path"`
-	Name    string   `json:"name"`
-	Title   string   `json:"title"`
-	Snippet string   `json:"snippet"`
-	Tags    []string `json:"tags"`
-	ModTime int64    `json:"modTime"`
+	Path          string   `json:"path"`
+	RelPath       string   `json:"relPath,omitempty"`
+	WorkspaceName string   `json:"workspaceName,omitempty"`
+	IsStandalone  bool     `json:"isStandalone,omitempty"`
+	Name          string   `json:"name"`
+	Title         string   `json:"title"`
+	Snippet       string   `json:"snippet"`
+	Tags          []string `json:"tags"`
+	ModTime       int64    `json:"modTime"`
 }
 
 type indexedNote struct {
-	Path         string
-	Name         string
-	Title        string
-	Content      string
-	ContentLower string
-	TitleLower   string
-	PathLower    string
-	Tags         []string
-	TagSet       map[string]struct{}
-	ModTime      int64
+	Path          string
+	RelPath       string
+	WorkspacePath string
+	WorkspaceName string
+	IsStandalone  bool
+	Name          string
+	Title         string
+	Content       string
+	ContentLower  string
+	TitleLower    string
+	PathLower     string
+	Tags          []string
+	TagSet        map[string]struct{}
+	ModTime       int64
 }
 
 type appConfig struct {
-	LastWorkspace string `json:"lastWorkspace"`
+	LastWorkspace   string            `json:"lastWorkspace,omitempty"`
+	Workspaces      []string          `json:"workspaces,omitempty"`
+	OpenFiles       []string          `json:"openFiles,omitempty"`
+	OpenFileTargets map[string]string `json:"openFileTargets,omitempty"`
 }
 
-// WorkspaceService manages the local Markdown workspace, file watching, and search/tag index.
+// WorkspaceService manages multiple local Markdown workspaces, standalone open files,
+// file watching, and the unified search/tag index.
 type WorkspaceService struct {
 	app *application.App
 
-	fileOpMu   sync.Mutex
-	mu         sync.RWMutex
-	rootDir    string
-	notes      map[string]*indexedNote
-	watcher    *fsnotify.Watcher
-	stopWatch  chan struct{}
-	discarding atomic.Bool
+	fileOpMu        sync.Mutex
+	mu              sync.RWMutex
+	workspaces      []string          // Canonical slash-separated absolute directory paths
+	openFiles       []string          // Canonical slash-separated absolute file paths (standalone)
+	openFileTargets map[string]string // Canonical standalone path -> authorized symlink-resolved real OS path
+	indexEpoch      uint64            // Monotonic counter bumped on mutations to reject stale reindex snapshots
+	initialNote     string            // Optional file to open on startup (e.g., from CLI args)
+	notes           map[string]*indexedNote
+	watcher               *fsnotify.Watcher
+	stopWatch             chan struct{}
+	discarding            atomic.Bool
+	reindexRetryScheduled atomic.Bool
+	skipConfig            bool // Used in tests to avoid touching user config
 }
 
 func NewWorkspaceService() *WorkspaceService {
 	s := &WorkspaceService{
-		notes: make(map[string]*indexedNote),
+		openFileTargets: make(map[string]string),
+		notes:           make(map[string]*indexedNote),
 	}
-	if cfg := loadConfig(); cfg.LastWorkspace != "" {
-		if info, err := os.Stat(cfg.LastWorkspace); err == nil && info.IsDir() {
-			_ = s.SetWorkspace(cfg.LastWorkspace)
-		}
+	s.loadFromConfig(loadConfig())
+	if len(s.workspaces) > 0 || len(s.openFiles) > 0 {
+		_ = s.reindex()
+		s.syncWatcher()
 	}
 	return s
+}
+
+func lookupPersistedTarget(targets map[string]string, key string) (string, bool) {
+	if len(targets) == 0 {
+		return "", false
+	}
+	if v, ok := targets[key]; ok {
+		return v, true
+	}
+	for k, v := range targets {
+		if samePath(k, key) {
+			return v, true
+		}
+	}
+	return "", false
+}
+
+func (s *WorkspaceService) loadFromConfig(cfg appConfig) {
+	var initialWorkspaces []string
+	if len(cfg.Workspaces) > 0 {
+		initialWorkspaces = cfg.Workspaces
+	} else if cfg.LastWorkspace != "" {
+		initialWorkspaces = []string{cfg.LastWorkspace}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.openFileTargets == nil {
+		s.openFileTargets = make(map[string]string)
+	}
+
+	for _, ws := range initialWorkspaces {
+		if canon, err := canonicalPath(ws); err == nil {
+			if info, err := os.Stat(osPath(canon)); err == nil && info.IsDir() {
+				if !containsPath(s.workspaces, canon) {
+					s.workspaces = append(s.workspaces, canon)
+				}
+			}
+		}
+	}
+
+	for _, f := range cfg.OpenFiles {
+		canon, err := canonicalPath(f)
+		if err != nil {
+			continue
+		}
+		absOS := osPath(canon)
+		info, err := os.Stat(absOS)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		realPath, rerr := filepath.EvalSymlinks(absOS)
+		if rerr != nil {
+			continue
+		}
+		if persisted, ok := lookupPersistedTarget(cfg.OpenFileTargets, canon); ok {
+			if !samePath(persisted, realPath) {
+				// File target changed while app was closed (e.g. replaced by symlink); require explicit reopen.
+				continue
+			}
+		} else if linfo, lerr := os.Lstat(absOS); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			// Legacy config without persisted targets: never auto-trust an unverified symlink on startup.
+			continue
+		}
+		raw, rerr := os.ReadFile(realPath)
+		if rerr != nil || validateTextContent(raw) != nil {
+			continue
+		}
+		if _, visible := s.findVisibleWorkspaceLocked(absOS); !visible && !containsPath(s.openFiles, canon) {
+			s.openFiles = append(s.openFiles, canon)
+			s.openFileTargets[canon] = filepath.Clean(realPath)
+		}
+	}
 }
 
 func (s *WorkspaceService) SetApp(app *application.App) {
@@ -111,10 +219,47 @@ func (s *WorkspaceService) SetDiscarding(discarding bool) {
 	s.discarding.Store(discarding)
 }
 
+// OpenStartupArgs registers any file or folder paths passed on the command line.
+func (s *WorkspaceService) OpenStartupArgs(args []string) {
+	for _, arg := range args {
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		info, err := os.Stat(arg)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			_, _ = s.AddWorkspace(arg)
+		} else if info.Mode().IsRegular() {
+			if opened, err := s.OpenStandaloneFile(arg); err == nil && opened != "" {
+				s.mu.Lock()
+				if s.initialNote == "" {
+					s.initialNote = opened
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
+}
+
+// GetInitialNote returns and clears any note path queued for opening on startup.
+func (s *WorkspaceService) GetInitialNote() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := s.initialNote
+	s.initialNote = ""
+	return p
+}
+
+// GetWorkspace returns the first open workspace path (for backward compatibility).
 func (s *WorkspaceService) GetWorkspace() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.rootDir
+	if len(s.workspaces) == 0 {
+		return ""
+	}
+	return s.workspaces[0]
 }
 
 // isDialogCancelled checks whether a Wails file dialog error represents user cancellation.
@@ -131,7 +276,7 @@ func isDialogCancelled(err error) bool {
 	return msg == "cancelled by user" || msg == "canceled by user"
 }
 
-// PickWorkspace opens a native OS folder picker and loads the selected workspace.
+// PickWorkspace opens a native OS folder picker and adds the selected workspace.
 func (s *WorkspaceService) PickWorkspace() (string, error) {
 	s.mu.RLock()
 	app := s.app
@@ -141,7 +286,7 @@ func (s *WorkspaceService) PickWorkspace() (string, error) {
 	}
 
 	selected, err := app.Dialog.OpenFile().
-		SetTitle("Open Markdown Workspace").
+		SetTitle("Add Markdown Workspace").
 		CanChooseDirectories(true).
 		CanChooseFiles(false).
 		CanCreateDirectories(true).
@@ -155,19 +300,56 @@ func (s *WorkspaceService) PickWorkspace() (string, error) {
 	if selected == "" {
 		return "", nil
 	}
-	if err := s.SetWorkspace(selected); err != nil {
-		return "", err
-	}
-	return selected, nil
+	return s.AddWorkspace(selected)
 }
 
-// SetWorkspace switches the active workspace, indexes all .md files, and starts watching.
+// PickFiles opens a native OS file picker to open one or more individual files.
+func (s *WorkspaceService) PickFiles() ([]string, error) {
+	s.mu.RLock()
+	app := s.app
+	s.mu.RUnlock()
+	if app == nil {
+		return nil, errors.New("application not initialized")
+	}
+
+	selected, err := app.Dialog.OpenFile().
+		SetTitle("Open Markdown File").
+		CanChooseFiles(true).
+		CanChooseDirectories(false).
+		AddFilter("Markdown Files (*.md, *.markdown, *.mdx)", "*.md;*.markdown;*.mdx").
+		AddFilter("All Files (*.*)", "*.*").
+		PromptForMultipleSelection()
+	if err != nil {
+		if isDialogCancelled(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+
+	opened := make([]string, 0, len(selected))
+	for _, p := range selected {
+		if p == "" {
+			continue
+		}
+		canon, err := s.OpenStandaloneFile(p)
+		if err != nil {
+			return opened, err
+		}
+		opened = append(opened, canon)
+	}
+	return opened, nil
+}
+
+// SetWorkspace replaces the workspace list with a single workspace directory.
 func (s *WorkspaceService) SetWorkspace(dir string) error {
-	absDir, err := filepath.Abs(dir)
+	canon, err := canonicalPath(dir)
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(absDir)
+	info, err := os.Stat(osPath(canon))
 	if err != nil {
 		return err
 	}
@@ -176,39 +358,253 @@ func (s *WorkspaceService) SetWorkspace(dir string) error {
 	}
 
 	s.mu.Lock()
-	s.rootDir = absDir
+	s.workspaces = []string{canon}
+	s.pruneOpenFilesCoveredByWorkspacesLocked()
+	s.pruneNotesOutsideSourcesLocked()
+	s.indexEpoch++
+	s.saveConfigLocked()
 	s.mu.Unlock()
-
-	saveConfig(appConfig{LastWorkspace: absDir})
 
 	if err := s.reindex(); err != nil {
 		return err
 	}
-	s.startWatcher(absDir)
+	s.syncWatcher()
 	s.emitChanged("workspace")
 	return nil
 }
 
-// GetTree returns the recursive folder & Markdown file hierarchy.
-func (s *WorkspaceService) GetTree() ([]FileNode, error) {
+// AddWorkspace adds a folder to the list of open workspaces, indexes its .md files, and watches it.
+func (s *WorkspaceService) AddWorkspace(dir string) (string, error) {
+	canon, err := canonicalPath(dir)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(osPath(canon))
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("workspace path is not a directory")
+	}
+
+	s.mu.Lock()
+	if existing, ok := findMatchingPath(s.workspaces, canon); ok {
+		s.mu.Unlock()
+		return existing, nil
+	}
+	s.workspaces = append(s.workspaces, canon)
+	s.pruneOpenFilesCoveredByWorkspacesLocked()
+	s.indexEpoch++
+	s.saveConfigLocked()
+	s.mu.Unlock()
+
+	if err := s.reindex(); err != nil {
+		return "", err
+	}
+	s.syncWatcher()
+	s.emitChanged("workspace")
+	return canon, nil
+}
+
+// RemoveWorkspace closes a workspace folder without deleting anything on disk.
+func (s *WorkspaceService) RemoveWorkspace(dir string) error {
+	canon, err := canonicalPath(dir)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	next := make([]string, 0, len(s.workspaces))
+	removed := false
+	for _, ws := range s.workspaces {
+		if samePath(ws, canon) {
+			removed = true
+			continue
+		}
+		next = append(next, ws)
+	}
+	if !removed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.workspaces = next
+	s.pruneNotesOutsideSourcesLocked()
+	s.indexEpoch++
+	s.saveConfigLocked()
+	s.mu.Unlock()
+
+	if err := s.reindex(); err != nil {
+		return err
+	}
+	s.syncWatcher()
+	s.emitChanged("workspace")
+	return nil
+}
+
+// OpenStandaloneFile opens an individual file outside (or inside) open workspaces.
+// If the file is already within an open workspace, its canonical path is returned without duplicating it.
+func (s *WorkspaceService) OpenStandaloneFile(filePath string) (string, error) {
+	canon, err := canonicalPath(filePath)
+	if err != nil {
+		return "", err
+	}
+	absOS := osPath(canon)
+	info, err := os.Stat(absOS)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", errors.New("selected path is a directory, not a file")
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("selected path is not a regular file")
+	}
+	realPath, err := filepath.EvalSymlinks(absOS)
+	if err != nil {
+		return "", err
+	}
+	raw, err := os.ReadFile(realPath)
+	if err != nil {
+		return "", err
+	}
+	if err := validateTextContent(raw); err != nil {
+		return "", err
+	}
+
+	s.mu.Lock()
+	if _, visible := s.findVisibleWorkspaceLocked(absOS); visible {
+		s.mu.Unlock()
+		return canon, nil
+	}
+	if existing, ok := findMatchingPath(s.openFiles, canon); ok {
+		s.mu.Unlock()
+		return existing, nil
+	}
+	if s.openFileTargets == nil {
+		s.openFileTargets = make(map[string]string)
+	}
+	s.openFiles = append(s.openFiles, canon)
+	s.openFileTargets[canon] = filepath.Clean(realPath)
+	s.notes[canon] = buildIndexedNote(canon, "", "", true, string(raw), info.ModTime().UnixMilli())
+	s.indexEpoch++
+	s.saveConfigLocked()
+	s.mu.Unlock()
+
+	s.syncWatcher()
+	s.emitChanged("open-file")
+	return canon, nil
+}
+
+// CloseStandaloneFile removes an individually opened file from the sidebar without deleting it from disk.
+func (s *WorkspaceService) CloseStandaloneFile(filePath string) error {
+	canon, err := canonicalPath(filePath)
+	if err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	next := make([]string, 0, len(s.openFiles))
+	removed := false
+	for _, f := range s.openFiles {
+		if samePath(f, canon) {
+			removed = true
+			delete(s.notes, f)
+			delete(s.openFileTargets, f)
+			continue
+		}
+		next = append(next, f)
+	}
+	if !removed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.openFiles = next
+	s.indexEpoch++
+	s.saveConfigLocked()
+	s.mu.Unlock()
+
+	s.syncWatcher()
+	s.emitChanged("close-file")
+	return nil
+}
+
+// GetWorkspaces returns all open workspaces with their recursive folder & Markdown file hierarchies.
+func (s *WorkspaceService) GetWorkspaces() ([]WorkspaceRoot, error) {
 	s.mu.RLock()
-	root := s.rootDir
+	wsList := append([]string(nil), s.workspaces...)
 	notesSnapshot := make(map[string]*indexedNote, len(s.notes))
 	for k, v := range s.notes {
 		notesSnapshot[k] = v
 	}
 	s.mu.RUnlock()
 
-	if root == "" {
-		return []FileNode{}, nil
+	out := make([]WorkspaceRoot, 0, len(wsList))
+	for _, ws := range wsList {
+		wsOS := osPath(ws)
+		children, err := buildTree(wsOS, "", notesSnapshot)
+		if err != nil {
+			children = []FileNode{}
+		}
+		out = append(out, WorkspaceRoot{
+			Path:     ws,
+			Name:     filepath.Base(wsOS),
+			Children: children,
+		})
 	}
-	return buildTree(root, "", notesSnapshot)
+	return out, nil
 }
 
-func buildTree(root, relDir string, notes map[string]*indexedNote) ([]FileNode, error) {
-	fullDir := root
+// GetOpenFiles returns all individually opened standalone files.
+func (s *WorkspaceService) GetOpenFiles() []FileNode {
+	s.mu.RLock()
+	files := append([]string(nil), s.openFiles...)
+	notesSnapshot := make(map[string]*indexedNote, len(s.notes))
+	for k, v := range s.notes {
+		notesSnapshot[k] = v
+	}
+	s.mu.RUnlock()
+
+	out := make([]FileNode, 0, len(files))
+	for _, canon := range files {
+		absOS := osPath(canon)
+		info, err := os.Stat(absOS)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		name := filepath.Base(absOS)
+		node := FileNode{
+			Name:         name,
+			Path:         canon,
+			IsDir:        false,
+			IsStandalone: true,
+			Title:        strings.TrimSuffix(name, filepath.Ext(name)),
+			ModTime:      info.ModTime().UnixMilli(),
+		}
+		if note, ok := notesSnapshot[canon]; ok {
+			node.Title = note.Title
+			node.Tags = note.Tags
+		}
+		out = append(out, node)
+	}
+	return out
+}
+
+// GetTree returns the recursive folder & Markdown file hierarchy of the first workspace.
+func (s *WorkspaceService) GetTree() ([]FileNode, error) {
+	workspaces, err := s.GetWorkspaces()
+	if err != nil {
+		return nil, err
+	}
+	if len(workspaces) == 0 {
+		return []FileNode{}, nil
+	}
+	return workspaces[0].Children, nil
+}
+
+func buildTree(rootOS, relDir string, notes map[string]*indexedNote) ([]FileNode, error) {
+	fullDir := rootOS
 	if relDir != "" {
-		fullDir = filepath.Join(root, filepath.FromSlash(relDir))
+		fullDir = filepath.Join(rootOS, filepath.FromSlash(relDir))
 	}
 	entries, err := os.ReadDir(fullDir)
 	if err != nil {
@@ -227,31 +623,35 @@ func buildTree(root, relDir string, notes map[string]*indexedNote) ([]FileNode, 
 		if relDir != "" {
 			relPath = relDir + "/" + name
 		}
+		fullPath := filepath.Join(fullDir, name)
+		canonPath := filepath.ToSlash(fullPath)
+
 		if entry.IsDir() {
-			children, err := buildTree(root, relPath, notes)
+			children, err := buildTree(rootOS, relPath, notes)
 			if err != nil {
 				continue
 			}
 			dirs = append(dirs, FileNode{
 				Name:     name,
-				Path:     relPath,
+				Path:     canonPath,
+				RelPath:  relPath,
 				IsDir:    true,
 				Children: children,
 			})
 		} else if isMarkdownFile(name) {
-			info, _ := entry.Info()
-			var modTime int64
-			if info != nil {
-				modTime = info.ModTime().UnixMilli()
+			info, err := os.Stat(fullPath)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
 			}
 			node := FileNode{
 				Name:    name,
-				Path:    relPath,
+				Path:    canonPath,
+				RelPath: relPath,
 				IsDir:   false,
 				Title:   strings.TrimSuffix(name, filepath.Ext(name)),
-				ModTime: modTime,
+				ModTime: info.ModTime().UnixMilli(),
 			}
-			if note, ok := notes[relPath]; ok {
+			if note, ok := notes[canonPath]; ok {
 				node.Title = note.Title
 				node.Tags = note.Tags
 			}
@@ -269,13 +669,9 @@ func buildTree(root, relDir string, notes map[string]*indexedNote) ([]FileNode, 
 	return append(dirs, files...), nil
 }
 
-// ReadFile loads a Markdown document from the workspace.
-func (s *WorkspaceService) ReadFile(relPath string) (NoteDocument, error) {
-	fullPath, cleanRel, err := s.resolvePath(relPath)
-	if err != nil {
-		return NoteDocument{}, err
-	}
-	raw, err := os.ReadFile(fullPath)
+// ReadFile loads a Markdown document from an open workspace or standalone open file.
+func (s *WorkspaceService) ReadFile(targetPath string) (NoteDocument, error) {
+	fullPath, canonKey, wsRoot, isStandalone, err := s.resolvePath(targetPath)
 	if err != nil {
 		return NoteDocument{}, err
 	}
@@ -283,29 +679,52 @@ func (s *WorkspaceService) ReadFile(relPath string) (NoteDocument, error) {
 	if err != nil {
 		return NoteDocument{}, err
 	}
+	if !info.Mode().IsRegular() {
+		return NoteDocument{}, errors.New("path is not a regular file")
+	}
+	raw, err := os.ReadFile(fullPath)
+	if err != nil {
+		return NoteDocument{}, err
+	}
+	if err := validateTextContent(raw); err != nil {
+		return NoteDocument{}, err
+	}
 	content := string(raw)
 	name := filepath.Base(fullPath)
 	tags := extractTags(content)
+
+	var relPath, wsName string
+	if !isStandalone && wsRoot != "" {
+		if r, rerr := filepath.Rel(osPath(wsRoot), fullPath); rerr == nil {
+			relPath = filepath.ToSlash(r)
+		}
+		wsName = filepath.Base(osPath(wsRoot))
+	}
+
 	return NoteDocument{
-		Path:      cleanRel,
-		Name:      name,
-		Title:     extractTitle(content, name),
-		Content:   content,
-		Tags:      tags,
-		WordCount: countWords(content),
-		ModTime:   info.ModTime().UnixMilli(),
+		Path:          canonKey,
+		RelPath:       relPath,
+		WorkspacePath: wsRoot,
+		WorkspaceName: wsName,
+		IsStandalone:  isStandalone,
+		Name:          name,
+		Title:         extractTitle(content, name),
+		Content:       content,
+		Tags:          tags,
+		WordCount:     countWords(content),
+		ModTime:       info.ModTime().UnixMilli(),
 	}, nil
 }
 
-// SaveFile writes updated content to a Markdown file and updates the index immediately.
-func (s *WorkspaceService) SaveFile(relPath string, content string) error {
+// SaveFile writes updated content to a file and updates the index immediately.
+func (s *WorkspaceService) SaveFile(targetPath string, content string) error {
 	s.fileOpMu.Lock()
 	defer s.fileOpMu.Unlock()
 
 	if s.discarding.Load() {
 		return nil
 	}
-	fullPath, cleanRel, err := s.resolvePath(relPath)
+	fullPath, canonKey, wsRoot, isStandalone, err := s.resolvePath(targetPath)
 	if err != nil {
 		return err
 	}
@@ -318,15 +737,23 @@ func (s *WorkspaceService) SaveFile(relPath string, content string) error {
 		modTime = info.ModTime().UnixMilli()
 	}
 
-	note := buildIndexedNote(cleanRel, content, modTime)
+	var relPath string
+	if !isStandalone && wsRoot != "" {
+		if r, rerr := filepath.Rel(osPath(wsRoot), fullPath); rerr == nil {
+			relPath = filepath.ToSlash(r)
+		}
+	}
+
+	note := buildIndexedNote(canonKey, relPath, wsRoot, isStandalone, content, modTime)
 	s.mu.Lock()
-	s.notes[cleanRel] = note
+	s.notes[canonKey] = note
+	s.indexEpoch++
 	s.mu.Unlock()
 	return nil
 }
 
-// CreateFile creates a new Markdown note inside dirRelPath (or workspace root if empty).
-func (s *WorkspaceService) CreateFile(dirRelPath string, name string) (string, error) {
+// CreateFile creates a new Markdown note inside dirPath (a workspace/folder path, relative path, or empty for first workspace root).
+func (s *WorkspaceService) CreateFile(dirPath string, name string) (string, error) {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
 		return "", errors.New("file name cannot be empty")
@@ -334,20 +761,29 @@ func (s *WorkspaceService) CreateFile(dirRelPath string, name string) (string, e
 	if !isMarkdownFile(trimmed) {
 		trimmed += ".md"
 	}
-	rel := trimmed
-	if dirRelPath != "" {
-		rel = strings.Trim(filepath.ToSlash(dirRelPath), "/") + "/" + trimmed
+
+	var target string
+	if dirPath == "" {
+		target = trimmed
+	} else if filepath.IsAbs(filepath.FromSlash(dirPath)) {
+		target = filepath.ToSlash(filepath.Join(filepath.FromSlash(dirPath), filepath.FromSlash(trimmed)))
+	} else {
+		target = strings.Trim(filepath.ToSlash(dirPath), "/") + "/" + trimmed
 	}
 
 	s.fileOpMu.Lock()
-	fullPath, cleanRel, err := s.resolvePath(rel)
+	fullPath, canonKey, wsRoot, isStandalone, err := s.resolvePath(target)
 	if err != nil {
 		s.fileOpMu.Unlock()
 		return "", err
 	}
+	if isStandalone || wsRoot == "" {
+		s.fileOpMu.Unlock()
+		return "", errors.New("cannot create file outside an open workspace")
+	}
 	if _, err := os.Stat(fullPath); err == nil {
 		s.fileOpMu.Unlock()
-		return "", fmt.Errorf("file already exists: %s", cleanRel)
+		return "", fmt.Errorf("file already exists: %s", canonKey)
 	}
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 		s.fileOpMu.Unlock()
@@ -360,45 +796,80 @@ func (s *WorkspaceService) CreateFile(dirRelPath string, name string) (string, e
 		return "", err
 	}
 
-	note := buildIndexedNote(cleanRel, initial, time.Now().UnixMilli())
+	var relPath string
+	if r, rerr := filepath.Rel(osPath(wsRoot), fullPath); rerr == nil {
+		relPath = filepath.ToSlash(r)
+	}
+	note := buildIndexedNote(canonKey, relPath, wsRoot, false, initial, time.Now().UnixMilli())
 	s.mu.Lock()
-	s.notes[cleanRel] = note
+	s.notes[canonKey] = note
+	s.indexEpoch++
 	s.mu.Unlock()
 	s.fileOpMu.Unlock()
 
 	s.emitChanged("created")
-	return cleanRel, nil
+	return canonKey, nil
 }
 
-// RenameFile renames a Markdown file within its directory.
-func (s *WorkspaceService) RenameFile(oldRelPath string, newName string) (string, error) {
+// RenameFile renames a file within its directory.
+func (s *WorkspaceService) RenameFile(oldPath string, newName string) (string, error) {
 	trimmed := strings.TrimSpace(newName)
 	if trimmed == "" {
 		return "", errors.New("new name cannot be empty")
 	}
-	if !isMarkdownFile(trimmed) {
-		trimmed += ".md"
+	if strings.ContainsAny(trimmed, "/\\") || trimmed == "." || trimmed == ".." {
+		return "", errors.New("new name must not contain path separators")
 	}
 
 	s.fileOpMu.Lock()
-	oldFull, oldClean, err := s.resolvePath(oldRelPath)
+	oldFull, oldKey, wsRoot, isStandalone, err := s.resolvePath(oldPath)
 	if err != nil {
 		s.fileOpMu.Unlock()
 		return "", err
 	}
-	dir := filepath.ToSlash(filepath.Dir(oldClean))
-	newRel := trimmed
-	if dir != "." && dir != "" {
-		newRel = dir + "/" + trimmed
+
+	if isMarkdownFile(oldFull) && !isMarkdownFile(trimmed) {
+		trimmed += ".md"
+	} else if !isStandalone && !isMarkdownFile(trimmed) {
+		trimmed += ".md"
 	}
-	newFull, newClean, err := s.resolvePath(newRel)
-	if err != nil {
-		s.fileOpMu.Unlock()
-		return "", err
+
+	newFull := filepath.Join(filepath.Dir(oldFull), trimmed)
+	var newKey string
+
+	if !isStandalone {
+		resolvedNewFull, resolvedNewKey, newWsRoot, _, rerr := s.resolvePath(filepath.ToSlash(newFull))
+		if rerr != nil {
+			s.fileOpMu.Unlock()
+			return "", rerr
+		}
+		if !samePath(newWsRoot, wsRoot) {
+			s.fileOpMu.Unlock()
+			return "", errors.New("rename target escapes workspace")
+		}
+		newFull = resolvedNewFull
+		newKey = resolvedNewKey
+	} else {
+		absNew, aerr := filepath.Abs(newFull)
+		if aerr != nil {
+			s.fileOpMu.Unlock()
+			return "", aerr
+		}
+		if !samePath(filepath.Dir(absNew), filepath.Dir(oldFull)) {
+			s.fileOpMu.Unlock()
+			return "", errors.New("rename target escapes parent directory")
+		}
+		if info, lerr := os.Lstat(absNew); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			s.fileOpMu.Unlock()
+			return "", errors.New("symlink target is not allowed")
+		}
+		newFull = absNew
+		newKey = filepath.ToSlash(absNew)
 	}
+
 	if _, err := os.Stat(newFull); err == nil {
 		s.fileOpMu.Unlock()
-		return "", fmt.Errorf("target file already exists: %s", newClean)
+		return "", fmt.Errorf("target file already exists: %s", filepath.Base(newFull))
 	}
 	if err := os.Rename(oldFull, newFull); err != nil {
 		s.fileOpMu.Unlock()
@@ -406,24 +877,70 @@ func (s *WorkspaceService) RenameFile(oldRelPath string, newName string) (string
 	}
 
 	s.mu.Lock()
-	if note, ok := s.notes[oldClean]; ok {
-		delete(s.notes, oldClean)
-		note.Path = newClean
-		note.Name = filepath.Base(newFull)
-		note.PathLower = strings.ToLower(newClean)
-		s.notes[newClean] = note
+	promotedWs := ""
+	if isStandalone {
+		delete(s.openFileTargets, oldKey)
+		if ws, visible := s.findVisibleWorkspaceLocked(newFull); visible {
+			promotedWs = ws
+			next := make([]string, 0, len(s.openFiles))
+			for _, f := range s.openFiles {
+				if !samePath(f, oldKey) {
+					next = append(next, f)
+				}
+			}
+			s.openFiles = next
+		} else {
+			for i, f := range s.openFiles {
+				if samePath(f, oldKey) {
+					s.openFiles[i] = newKey
+					break
+				}
+			}
+			if s.openFileTargets == nil {
+				s.openFileTargets = make(map[string]string)
+			}
+			if realNew, rerr := filepath.EvalSymlinks(newFull); rerr == nil {
+				s.openFileTargets[newKey] = filepath.Clean(realNew)
+			} else {
+				s.openFileTargets[newKey] = filepath.Clean(newFull)
+			}
+		}
+		s.saveConfigLocked()
 	}
+	if note, ok := s.notes[oldKey]; ok {
+		delete(s.notes, oldKey)
+		note.Path = newKey
+		note.Name = filepath.Base(newFull)
+		if promotedWs != "" {
+			note.IsStandalone = false
+			note.WorkspacePath = promotedWs
+			note.WorkspaceName = filepath.Base(osPath(promotedWs))
+			if r, rerr := filepath.Rel(osPath(promotedWs), newFull); rerr == nil {
+				note.RelPath = filepath.ToSlash(r)
+			}
+		} else if !isStandalone && wsRoot != "" {
+			if r, rerr := filepath.Rel(osPath(wsRoot), newFull); rerr == nil {
+				note.RelPath = filepath.ToSlash(r)
+			}
+		}
+		note.PathLower = strings.ToLower(note.displayPathForSearch())
+		s.notes[newKey] = note
+	}
+	s.indexEpoch++
 	s.mu.Unlock()
 	s.fileOpMu.Unlock()
 
+	if isStandalone {
+		s.syncWatcher()
+	}
 	s.emitChanged("renamed")
-	return newClean, nil
+	return newKey, nil
 }
 
-// DeleteFile deletes a Markdown file from the workspace.
-func (s *WorkspaceService) DeleteFile(relPath string) error {
+// DeleteFile deletes a file from disk and removes it from the index (and open files if standalone).
+func (s *WorkspaceService) DeleteFile(targetPath string) error {
 	s.fileOpMu.Lock()
-	fullPath, cleanRel, err := s.resolvePath(relPath)
+	fullPath, canonKey, _, isStandalone, err := s.resolvePath(targetPath)
 	if err != nil {
 		s.fileOpMu.Unlock()
 		return err
@@ -433,15 +950,31 @@ func (s *WorkspaceService) DeleteFile(relPath string) error {
 		return err
 	}
 	s.mu.Lock()
-	delete(s.notes, cleanRel)
+	delete(s.notes, canonKey)
+	if isStandalone {
+		next := make([]string, 0, len(s.openFiles))
+		for _, f := range s.openFiles {
+			if !samePath(f, canonKey) {
+				next = append(next, f)
+			} else {
+				delete(s.openFileTargets, f)
+			}
+		}
+		s.openFiles = next
+		s.saveConfigLocked()
+	}
+	s.indexEpoch++
 	s.mu.Unlock()
 	s.fileOpMu.Unlock()
 
+	if isStandalone {
+		s.syncWatcher()
+	}
 	s.emitChanged("deleted")
 	return nil
 }
 
-// GetTags returns all #tags across the workspace sorted by frequency then alphabetically.
+// GetTags returns all #tags across all open workspaces and standalone files sorted by frequency then alphabetically.
 func (s *WorkspaceService) GetTags() []TagCount {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -466,7 +999,7 @@ func (s *WorkspaceService) GetTags() []TagCount {
 	return out
 }
 
-// Search filters notes by optional full-text query and/or optional #tag.
+// Search filters notes across all open workspaces and standalone files by optional full-text query and/or optional #tag.
 func (s *WorkspaceService) Search(query string, tag string) []SearchResult {
 	q := strings.ToLower(strings.TrimSpace(query))
 	tokens := strings.Fields(q)
@@ -500,12 +1033,15 @@ func (s *WorkspaceService) Search(query string, tag string) []SearchResult {
 
 		snippet := buildSnippet(note.Content, note.ContentLower, tokens)
 		results = append(results, SearchResult{
-			Path:    note.Path,
-			Name:    note.Name,
-			Title:   note.Title,
-			Snippet: snippet,
-			Tags:    note.Tags,
-			ModTime: note.ModTime,
+			Path:          note.Path,
+			RelPath:       note.RelPath,
+			WorkspaceName: note.WorkspaceName,
+			IsStandalone:  note.IsStandalone,
+			Name:          note.Name,
+			Title:         note.Title,
+			Snippet:       snippet,
+			Tags:          note.Tags,
+			ModTime:       note.ModTime,
 		})
 	}
 
@@ -526,6 +1062,41 @@ func (s *WorkspaceService) Search(query string, tag string) []SearchResult {
 	return results
 }
 
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(filepath.FromSlash(p))
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(filepath.Clean(abs)), nil
+}
+
+func osPath(canon string) string {
+	return filepath.FromSlash(canon)
+}
+
+func samePath(a, b string) bool {
+	ca := filepath.Clean(filepath.FromSlash(a))
+	cb := filepath.Clean(filepath.FromSlash(b))
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func containsPath(list []string, target string) bool {
+	_, ok := findMatchingPath(list, target)
+	return ok
+}
+
+func findMatchingPath(list []string, target string) (string, bool) {
+	for _, item := range list {
+		if samePath(item, target) {
+			return item, true
+		}
+	}
+	return "", false
+}
+
 func isPathWithin(root, target string) bool {
 	rel, err := filepath.Rel(root, target)
 	if err != nil || filepath.IsAbs(rel) {
@@ -534,131 +1105,303 @@ func isPathWithin(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (s *WorkspaceService) resolvePath(relPath string) (string, string, error) {
-	s.mu.RLock()
-	root := s.rootDir
-	s.mu.RUnlock()
-	if root == "" {
-		return "", "", errors.New("no workspace open")
+func isVisibleInWorkspace(wsOS, absOS string) bool {
+	if !isPathWithin(wsOS, absOS) {
+		return false
 	}
-	cleanRel := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(relPath, "/")))
-	if cleanRel == "." || strings.HasPrefix(cleanRel, "../") || cleanRel == ".." {
-		return "", "", errors.New("invalid path outside workspace")
+	rel, err := filepath.Rel(wsOS, absOS)
+	if err != nil || rel == "." || rel == "" {
+		return false
 	}
-	fullPath := filepath.Join(root, filepath.FromSlash(cleanRel))
-	absFull, err := filepath.Abs(fullPath)
-	if err != nil {
-		return "", "", err
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if part == "" || shouldIgnoreName(part) {
+			return false
+		}
 	}
-	if !isPathWithin(root, absFull) {
-		return "", "", errors.New("path escapes workspace root")
+	if !isMarkdownFile(filepath.Base(absOS)) {
+		return false
+	}
+	realWs, err1 := filepath.EvalSymlinks(wsOS)
+	if err1 != nil {
+		return false
+	}
+	realFile, err2 := filepath.EvalSymlinks(absOS)
+	if err2 != nil {
+		return false
+	}
+	return isPathWithin(realWs, realFile)
+}
+
+func (s *WorkspaceService) findVisibleWorkspaceLocked(absOS string) (string, bool) {
+	for _, ws := range s.workspaces {
+		if isVisibleInWorkspace(osPath(ws), absOS) {
+			return ws, true
+		}
+	}
+	return "", false
+}
+
+func (s *WorkspaceService) pruneOpenFilesCoveredByWorkspacesLocked() {
+	if len(s.openFiles) == 0 || len(s.workspaces) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(s.openFiles))
+	for _, f := range s.openFiles {
+		if _, visible := s.findVisibleWorkspaceLocked(osPath(f)); !visible {
+			kept = append(kept, f)
+		} else {
+			delete(s.openFileTargets, f)
+		}
+	}
+	s.openFiles = kept
+}
+
+func verifyWithinWorkspace(rootOS, absFull string) error {
+	if !isPathWithin(rootOS, absFull) {
+		return errors.New("path escapes workspace root")
 	}
 
-	realRoot, err := filepath.EvalSymlinks(root)
+	realRoot, err := filepath.EvalSymlinks(rootOS)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 
 	// Verify real (symlink-resolved) containment for both existing paths and
 	// not-yet-created paths (by resolving the nearest existing ancestor).
 	if realFull, err := filepath.EvalSymlinks(absFull); err == nil {
 		if !isPathWithin(realRoot, realFull) {
-			return "", "", errors.New("path escapes workspace root via symlink")
+			return errors.New("path escapes workspace root via symlink")
 		}
 	} else if os.IsNotExist(err) {
 		// Reject dangling symlinks at the target itself.
 		if info, lerr := os.Lstat(absFull); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return "", "", errors.New("dangling symlink target is not allowed")
+			return errors.New("dangling symlink target is not allowed")
 		}
 		ancestor := filepath.Dir(absFull)
 		for {
 			realAncestor, aerr := filepath.EvalSymlinks(ancestor)
 			if aerr == nil {
 				if !isPathWithin(realRoot, realAncestor) {
-					return "", "", errors.New("path escapes workspace root via symlink")
+					return errors.New("path escapes workspace root via symlink")
 				}
 				break
 			}
 			if !os.IsNotExist(aerr) {
-				return "", "", aerr
+				return aerr
 			}
 			parent := filepath.Dir(ancestor)
 			if parent == ancestor {
-				return "", "", errors.New("path escapes workspace root")
+				return errors.New("path escapes workspace root")
 			}
 			ancestor = parent
 		}
 	} else {
-		return "", "", err
-	}
-
-	relCheck, err := filepath.Rel(root, absFull)
-	if err != nil {
-		return "", "", err
-	}
-	return absFull, filepath.ToSlash(relCheck), nil
-}
-
-func (s *WorkspaceService) reindex() error {
-	s.mu.RLock()
-	root := s.rootDir
-	s.mu.RUnlock()
-	if root == "" {
-		return nil
-	}
-
-	realRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
 		return err
 	}
-
-	fresh := make(map[string]*indexedNote)
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		name := d.Name()
-		if path != root && shouldIgnoreName(name) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() || !isMarkdownFile(name) {
-			return nil
-		}
-		realPath, err := filepath.EvalSymlinks(path)
-		if err != nil || !isPathWithin(realRoot, realPath) {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return nil
-		}
-		raw, err := os.ReadFile(realPath)
-		if err != nil {
-			return nil
-		}
-		info, _ := d.Info()
-		var modTime int64
-		if info != nil {
-			modTime = info.ModTime().UnixMilli()
-		}
-		relSlash := filepath.ToSlash(rel)
-		fresh[relSlash] = buildIndexedNote(relSlash, string(raw), modTime)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	s.mu.Lock()
-	s.notes = fresh
-	s.mu.Unlock()
 	return nil
 }
 
-func (s *WorkspaceService) startWatcher(root string) {
+func (s *WorkspaceService) resolvePath(targetPath string) (string, string, string, bool, error) {
+	s.mu.RLock()
+	workspaces := append([]string(nil), s.workspaces...)
+	openFiles := append([]string(nil), s.openFiles...)
+	openFileTargets := make(map[string]string, len(s.openFileTargets))
+	for k, v := range s.openFileTargets {
+		openFileTargets[k] = v
+	}
+	s.mu.RUnlock()
+
+	nativeInput := filepath.FromSlash(targetPath)
+	if !filepath.IsAbs(nativeInput) {
+		if len(workspaces) == 0 {
+			return "", "", "", false, errors.New("no workspace open")
+		}
+		root := workspaces[0]
+		rootOS := osPath(root)
+		cleanRel := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(targetPath, "/")))
+		if cleanRel == "." || strings.HasPrefix(cleanRel, "../") || cleanRel == ".." {
+			return "", "", "", false, errors.New("invalid path outside workspace")
+		}
+		fullPath := filepath.Join(rootOS, filepath.FromSlash(cleanRel))
+		absFull, err := filepath.Abs(fullPath)
+		if err != nil {
+			return "", "", "", false, err
+		}
+		if err := verifyWithinWorkspace(rootOS, absFull); err != nil {
+			return "", "", "", false, err
+		}
+		return absFull, filepath.ToSlash(absFull), root, false, nil
+	}
+
+	absFull, err := filepath.Abs(nativeInput)
+	if err != nil {
+		return "", "", "", false, err
+	}
+
+	// 1. Check explicitly opened standalone files first (covers non-Markdown or ignored-dir files
+	// that live inside a workspace folder but are explicitly managed as standalone open files).
+	if matched, ok := findMatchingPath(openFiles, filepath.ToSlash(absFull)); ok {
+		authorizedReal, hasAuth := openFileTargets[matched]
+		if realFull, err := filepath.EvalSymlinks(absFull); err == nil {
+			if hasAuth && !samePath(authorizedReal, realFull) {
+				return "", "", "", false, errors.New("standalone file symlink target changed")
+			}
+		} else if os.IsNotExist(err) {
+			if info, lerr := os.Lstat(absFull); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return "", "", "", false, errors.New("dangling symlink target is not allowed")
+			}
+			if hasAuth {
+				realParent, perr := filepath.EvalSymlinks(filepath.Dir(absFull))
+				if perr != nil || !samePath(filepath.Dir(authorizedReal), realParent) {
+					return "", "", "", false, errors.New("standalone file parent directory changed")
+				}
+			}
+		} else {
+			return "", "", "", false, err
+		}
+		return absFull, matched, "", true, nil
+	}
+
+	// 2. Check all open workspaces.
+	for _, ws := range workspaces {
+		wsOS := osPath(ws)
+		if isPathWithin(wsOS, absFull) {
+			if err := verifyWithinWorkspace(wsOS, absFull); err != nil {
+				return "", "", "", false, err
+			}
+			return absFull, filepath.ToSlash(absFull), ws, false, nil
+		}
+	}
+
+	return "", "", "", false, errors.New("path is outside open workspaces and open files")
+}
+
+func (s *WorkspaceService) pruneNotesOutsideSourcesLocked() {
+	for key, note := range s.notes {
+		if note.IsStandalone {
+			if !containsPath(s.openFiles, key) {
+				delete(s.notes, key)
+			}
+			continue
+		}
+		if _, visible := s.findVisibleWorkspaceLocked(osPath(key)); !visible {
+			delete(s.notes, key)
+		}
+	}
+}
+
+func (s *WorkspaceService) reindex() error {
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		s.mu.RLock()
+		startEpoch := s.indexEpoch
+		workspaces := append([]string(nil), s.workspaces...)
+		openFiles := append([]string(nil), s.openFiles...)
+		openFileTargets := make(map[string]string, len(s.openFileTargets))
+		for k, v := range s.openFileTargets {
+			openFileTargets[k] = v
+		}
+		s.mu.RUnlock()
+
+		fresh := buildIndexSnapshot(workspaces, openFiles, openFileTargets)
+		if s.commitIndexSnapshot(startEpoch, fresh) {
+			return nil
+		}
+	}
+	if s.reindexRetryScheduled.CompareAndSwap(false, true) {
+		time.AfterFunc(100*time.Millisecond, func() {
+			s.reindexRetryScheduled.Store(false)
+			if err := s.reindex(); err == nil {
+				s.emitChanged("fs")
+			}
+		})
+	}
+	return nil
+}
+
+func (s *WorkspaceService) commitIndexSnapshot(startEpoch uint64, fresh map[string]*indexedNote) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.indexEpoch != startEpoch {
+		return false
+	}
+	s.notes = fresh
+	return true
+}
+
+func buildIndexSnapshot(workspaces, openFiles []string, openFileTargets map[string]string) map[string]*indexedNote {
+	fresh := make(map[string]*indexedNote)
+
+	for _, ws := range workspaces {
+		rootOS := osPath(ws)
+		realRoot, err := filepath.EvalSymlinks(rootOS)
+		if err != nil {
+			continue
+		}
+
+		_ = filepath.WalkDir(rootOS, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			name := d.Name()
+			if path != rootOS && shouldIgnoreName(name) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() || !isMarkdownFile(name) {
+				return nil
+			}
+			realPath, err := filepath.EvalSymlinks(path)
+			if err != nil || !isPathWithin(realRoot, realPath) {
+				return nil
+			}
+			info, err := os.Stat(realPath)
+			if err != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			rel, err := filepath.Rel(rootOS, path)
+			if err != nil {
+				return nil
+			}
+			raw, err := os.ReadFile(realPath)
+			if err != nil || validateTextContent(raw) != nil {
+				return nil
+			}
+			canonKey := filepath.ToSlash(path)
+			relSlash := filepath.ToSlash(rel)
+			fresh[canonKey] = buildIndexedNote(canonKey, relSlash, ws, false, string(raw), info.ModTime().UnixMilli())
+			return nil
+		})
+	}
+
+	for _, f := range openFiles {
+		absOS := osPath(f)
+		info, err := os.Stat(absOS)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		realPath, err := filepath.EvalSymlinks(absOS)
+		if err != nil {
+			continue
+		}
+		if authorizedReal, hasAuth := openFileTargets[f]; hasAuth && !samePath(authorizedReal, realPath) {
+			continue
+		}
+		raw, err := os.ReadFile(realPath)
+		if err != nil || validateTextContent(raw) != nil {
+			continue
+		}
+		if _, already := fresh[f]; !already {
+			fresh[f] = buildIndexedNote(f, "", "", true, string(raw), info.ModTime().UnixMilli())
+		}
+	}
+
+	return fresh
+}
+
+func (s *WorkspaceService) syncWatcher() {
 	s.mu.Lock()
 	if s.stopWatch != nil {
 		close(s.stopWatch)
@@ -667,6 +1410,14 @@ func (s *WorkspaceService) startWatcher(root string) {
 	if s.watcher != nil {
 		_ = s.watcher.Close()
 		s.watcher = nil
+	}
+
+	workspaces := append([]string(nil), s.workspaces...)
+	openFiles := append([]string(nil), s.openFiles...)
+
+	if len(workspaces) == 0 && len(openFiles) == 0 {
+		s.mu.Unlock()
+		return
 	}
 
 	watcher, err := fsnotify.NewWatcher()
@@ -679,16 +1430,37 @@ func (s *WorkspaceService) startWatcher(root string) {
 	s.stopWatch = stopCh
 	s.mu.Unlock()
 
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
+	watchedDirs := make(map[string]struct{})
+	addWatchDir := func(dir string) {
+		key := filepath.Clean(dir)
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+		}
+		if _, exists := watchedDirs[key]; exists {
+			return
+		}
+		if err := watcher.Add(dir); err == nil {
+			watchedDirs[key] = struct{}{}
+		}
+	}
+
+	for _, ws := range workspaces {
+		rootOS := osPath(ws)
+		_ = filepath.WalkDir(rootOS, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			if path != rootOS && shouldIgnoreName(d.Name()) {
+				return filepath.SkipDir
+			}
+			addWatchDir(path)
 			return nil
-		}
-		if path != root && shouldIgnoreName(d.Name()) {
-			return filepath.SkipDir
-		}
-		_ = watcher.Add(path)
-		return nil
-	})
+		})
+	}
+
+	for _, f := range openFiles {
+		addWatchDir(filepath.Dir(osPath(f)))
+	}
 
 	go func() {
 		var timer *time.Timer
@@ -705,7 +1477,28 @@ func (s *WorkspaceService) startWatcher(root string) {
 				if !ok {
 					return
 				}
-				if ev.Has(fsnotify.Create) {
+				relevant := false
+				inWorkspace := false
+				for _, ws := range workspaces {
+					if isPathWithin(osPath(ws), ev.Name) {
+						relevant = true
+						inWorkspace = true
+						break
+					}
+				}
+				if !relevant {
+					evSlash := filepath.ToSlash(ev.Name)
+					for _, f := range openFiles {
+						if samePath(f, evSlash) {
+							relevant = true
+							break
+						}
+					}
+				}
+				if !relevant {
+					continue
+				}
+				if inWorkspace && ev.Has(fsnotify.Create) {
 					if info, err := os.Stat(ev.Name); err == nil && info.IsDir() && !shouldIgnoreName(info.Name()) {
 						_ = watcher.Add(ev.Name)
 					}
@@ -738,6 +1531,25 @@ func (s *WorkspaceService) emitChanged(reason string) {
 	}
 }
 
+func (s *WorkspaceService) saveConfigLocked() {
+	if s.skipConfig {
+		return
+	}
+	targets := make(map[string]string, len(s.openFileTargets))
+	for k, v := range s.openFileTargets {
+		targets[k] = v
+	}
+	cfg := appConfig{
+		Workspaces:      append([]string(nil), s.workspaces...),
+		OpenFiles:       append([]string(nil), s.openFiles...),
+		OpenFileTargets: targets,
+	}
+	if len(s.workspaces) > 0 {
+		cfg.LastWorkspace = s.workspaces[0]
+	}
+	saveConfig(cfg)
+}
+
 // --- Markdown & Tag Helpers ---
 
 var (
@@ -745,26 +1557,45 @@ var (
 	fenceRe     = regexp.MustCompile("(?m)^```")
 )
 
-func buildIndexedNote(relPath, content string, modTime int64) *indexedNote {
-	name := filepath.Base(relPath)
+func (n *indexedNote) displayPathForSearch() string {
+	if n.IsStandalone {
+		return n.Path
+	}
+	if n.WorkspaceName != "" && n.RelPath != "" {
+		return n.WorkspaceName + "/" + n.RelPath
+	}
+	return n.Path
+}
+
+func buildIndexedNote(canonPath, relPath, wsRoot string, isStandalone bool, content string, modTime int64) *indexedNote {
+	name := filepath.Base(osPath(canonPath))
 	title := extractTitle(content, name)
 	tags := extractTags(content)
 	tagSet := make(map[string]struct{}, len(tags))
 	for _, t := range tags {
 		tagSet[t] = struct{}{}
 	}
-	return &indexedNote{
-		Path:         relPath,
-		Name:         name,
-		Title:        title,
-		Content:      content,
-		ContentLower: strings.ToLower(content),
-		TitleLower:   strings.ToLower(title),
-		PathLower:    strings.ToLower(relPath),
-		Tags:         tags,
-		TagSet:       tagSet,
-		ModTime:      modTime,
+	var wsName string
+	if !isStandalone && wsRoot != "" {
+		wsName = filepath.Base(osPath(wsRoot))
 	}
+	n := &indexedNote{
+		Path:          canonPath,
+		RelPath:       relPath,
+		WorkspacePath: wsRoot,
+		WorkspaceName: wsName,
+		IsStandalone:  isStandalone,
+		Name:          name,
+		Title:         title,
+		Content:       content,
+		ContentLower:  strings.ToLower(content),
+		TitleLower:    strings.ToLower(title),
+		Tags:          tags,
+		TagSet:        tagSet,
+		ModTime:       modTime,
+	}
+	n.PathLower = strings.ToLower(n.displayPathForSearch())
+	return n
 }
 
 func extractTitle(content, fallbackName string) string {
@@ -892,6 +1723,16 @@ func buildSnippet(content, contentLower string, tokens []string) string {
 		snippet = snippet + "…"
 	}
 	return snippet
+}
+
+func validateTextContent(raw []byte) error {
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return errors.New("binary files are not supported")
+	}
+	if !utf8.Valid(raw) {
+		return errors.New("file is not valid UTF-8 text")
+	}
+	return nil
 }
 
 func countWords(s string) int {
