@@ -520,7 +520,7 @@ onBeforeUnmount(() => {
     <aside class="sidebar">
       <header class="sidebar-header">
         <div class="brand-title">
-          <span class="folder-dot">◈</span>
+          <img class="brand-icon" src="/favicon.png" alt="" aria-hidden="true" />
           <span class="workspace-name">Bergamot</span>
         </div>
         <div class="header-actions">
@@ -865,11 +865,12 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
-.folder-dot {
-  color: var(--accent);
-  display: inline-flex;
-  align-items: center;
-  line-height: 1;
+.brand-icon {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  object-fit: contain;
+  display: block;
 }
 
 .workspace-name {
