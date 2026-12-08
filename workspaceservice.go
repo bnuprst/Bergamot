@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -76,11 +78,13 @@ type appConfig struct {
 type WorkspaceService struct {
 	app *application.App
 
-	mu        sync.RWMutex
-	rootDir   string
-	notes     map[string]*indexedNote
-	watcher   *fsnotify.Watcher
-	stopWatch chan struct{}
+	fileOpMu   sync.Mutex
+	mu         sync.RWMutex
+	rootDir    string
+	notes      map[string]*indexedNote
+	watcher    *fsnotify.Watcher
+	stopWatch  chan struct{}
+	discarding atomic.Bool
 }
 
 func NewWorkspaceService() *WorkspaceService {
@@ -101,10 +105,30 @@ func (s *WorkspaceService) SetApp(app *application.App) {
 	s.mu.Unlock()
 }
 
+// SetDiscarding marks the workspace as discarding unsaved changes during shutdown,
+// preventing late unload SaveFile calls from writing to disk.
+func (s *WorkspaceService) SetDiscarding(discarding bool) {
+	s.discarding.Store(discarding)
+}
+
 func (s *WorkspaceService) GetWorkspace() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.rootDir
+}
+
+// isDialogCancelled checks whether a Wails file dialog error represents user cancellation.
+// Wails v3 returns internal/go-common-file-dialog/cfd.ErrorCancelled ("cancelled by user")
+// on Windows without re-exporting a sentinel error from pkg/application.
+func isDialogCancelled(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	msg := strings.ToLower(strings.TrimSpace(err.Error()))
+	return msg == "cancelled by user" || msg == "canceled by user"
 }
 
 // PickWorkspace opens a native OS folder picker and loads the selected workspace.
@@ -123,10 +147,13 @@ func (s *WorkspaceService) PickWorkspace() (string, error) {
 		CanCreateDirectories(true).
 		PromptForSingleSelection()
 	if err != nil {
+		if isDialogCancelled(err) {
+			return "", nil
+		}
 		return "", err
 	}
 	if selected == "" {
-		return s.GetWorkspace(), nil
+		return "", nil
 	}
 	if err := s.SetWorkspace(selected); err != nil {
 		return "", err
@@ -272,6 +299,12 @@ func (s *WorkspaceService) ReadFile(relPath string) (NoteDocument, error) {
 
 // SaveFile writes updated content to a Markdown file and updates the index immediately.
 func (s *WorkspaceService) SaveFile(relPath string, content string) error {
+	s.fileOpMu.Lock()
+	defer s.fileOpMu.Unlock()
+
+	if s.discarding.Load() {
+		return nil
+	}
 	fullPath, cleanRel, err := s.resolvePath(relPath)
 	if err != nil {
 		return err
@@ -305,19 +338,25 @@ func (s *WorkspaceService) CreateFile(dirRelPath string, name string) (string, e
 	if dirRelPath != "" {
 		rel = strings.Trim(filepath.ToSlash(dirRelPath), "/") + "/" + trimmed
 	}
+
+	s.fileOpMu.Lock()
 	fullPath, cleanRel, err := s.resolvePath(rel)
 	if err != nil {
+		s.fileOpMu.Unlock()
 		return "", err
 	}
 	if _, err := os.Stat(fullPath); err == nil {
+		s.fileOpMu.Unlock()
 		return "", fmt.Errorf("file already exists: %s", cleanRel)
 	}
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		s.fileOpMu.Unlock()
 		return "", err
 	}
 	title := strings.TrimSuffix(filepath.Base(trimmed), filepath.Ext(trimmed))
 	initial := fmt.Sprintf("# %s\n\n", title)
 	if err := os.WriteFile(fullPath, []byte(initial), 0o644); err != nil {
+		s.fileOpMu.Unlock()
 		return "", err
 	}
 
@@ -325,22 +364,27 @@ func (s *WorkspaceService) CreateFile(dirRelPath string, name string) (string, e
 	s.mu.Lock()
 	s.notes[cleanRel] = note
 	s.mu.Unlock()
+	s.fileOpMu.Unlock()
+
 	s.emitChanged("created")
 	return cleanRel, nil
 }
 
 // RenameFile renames a Markdown file within its directory.
 func (s *WorkspaceService) RenameFile(oldRelPath string, newName string) (string, error) {
-	oldFull, oldClean, err := s.resolvePath(oldRelPath)
-	if err != nil {
-		return "", err
-	}
 	trimmed := strings.TrimSpace(newName)
 	if trimmed == "" {
 		return "", errors.New("new name cannot be empty")
 	}
 	if !isMarkdownFile(trimmed) {
 		trimmed += ".md"
+	}
+
+	s.fileOpMu.Lock()
+	oldFull, oldClean, err := s.resolvePath(oldRelPath)
+	if err != nil {
+		s.fileOpMu.Unlock()
+		return "", err
 	}
 	dir := filepath.ToSlash(filepath.Dir(oldClean))
 	newRel := trimmed
@@ -349,12 +393,15 @@ func (s *WorkspaceService) RenameFile(oldRelPath string, newName string) (string
 	}
 	newFull, newClean, err := s.resolvePath(newRel)
 	if err != nil {
+		s.fileOpMu.Unlock()
 		return "", err
 	}
 	if _, err := os.Stat(newFull); err == nil {
+		s.fileOpMu.Unlock()
 		return "", fmt.Errorf("target file already exists: %s", newClean)
 	}
 	if err := os.Rename(oldFull, newFull); err != nil {
+		s.fileOpMu.Unlock()
 		return "", err
 	}
 
@@ -367,22 +414,29 @@ func (s *WorkspaceService) RenameFile(oldRelPath string, newName string) (string
 		s.notes[newClean] = note
 	}
 	s.mu.Unlock()
+	s.fileOpMu.Unlock()
+
 	s.emitChanged("renamed")
 	return newClean, nil
 }
 
 // DeleteFile deletes a Markdown file from the workspace.
 func (s *WorkspaceService) DeleteFile(relPath string) error {
+	s.fileOpMu.Lock()
 	fullPath, cleanRel, err := s.resolvePath(relPath)
 	if err != nil {
+		s.fileOpMu.Unlock()
 		return err
 	}
 	if err := os.Remove(fullPath); err != nil {
+		s.fileOpMu.Unlock()
 		return err
 	}
 	s.mu.Lock()
 	delete(s.notes, cleanRel)
 	s.mu.Unlock()
+	s.fileOpMu.Unlock()
+
 	s.emitChanged("deleted")
 	return nil
 }
@@ -472,6 +526,14 @@ func (s *WorkspaceService) Search(query string, tag string) []SearchResult {
 	return results
 }
 
+func isPathWithin(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil || filepath.IsAbs(rel) {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func (s *WorkspaceService) resolvePath(relPath string) (string, string, error) {
 	s.mu.RLock()
 	root := s.rootDir
@@ -488,9 +550,51 @@ func (s *WorkspaceService) resolvePath(relPath string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	relCheck, err := filepath.Rel(root, absFull)
-	if err != nil || strings.HasPrefix(relCheck, "..") {
+	if !isPathWithin(root, absFull) {
 		return "", "", errors.New("path escapes workspace root")
+	}
+
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", "", err
+	}
+
+	// Verify real (symlink-resolved) containment for both existing paths and
+	// not-yet-created paths (by resolving the nearest existing ancestor).
+	if realFull, err := filepath.EvalSymlinks(absFull); err == nil {
+		if !isPathWithin(realRoot, realFull) {
+			return "", "", errors.New("path escapes workspace root via symlink")
+		}
+	} else if os.IsNotExist(err) {
+		// Reject dangling symlinks at the target itself.
+		if info, lerr := os.Lstat(absFull); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", "", errors.New("dangling symlink target is not allowed")
+		}
+		ancestor := filepath.Dir(absFull)
+		for {
+			realAncestor, aerr := filepath.EvalSymlinks(ancestor)
+			if aerr == nil {
+				if !isPathWithin(realRoot, realAncestor) {
+					return "", "", errors.New("path escapes workspace root via symlink")
+				}
+				break
+			}
+			if !os.IsNotExist(aerr) {
+				return "", "", aerr
+			}
+			parent := filepath.Dir(ancestor)
+			if parent == ancestor {
+				return "", "", errors.New("path escapes workspace root")
+			}
+			ancestor = parent
+		}
+	} else {
+		return "", "", err
+	}
+
+	relCheck, err := filepath.Rel(root, absFull)
+	if err != nil {
+		return "", "", err
 	}
 	return absFull, filepath.ToSlash(relCheck), nil
 }
@@ -503,8 +607,13 @@ func (s *WorkspaceService) reindex() error {
 		return nil
 	}
 
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return err
+	}
+
 	fresh := make(map[string]*indexedNote)
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil
 		}
@@ -518,11 +627,15 @@ func (s *WorkspaceService) reindex() error {
 		if d.IsDir() || !isMarkdownFile(name) {
 			return nil
 		}
+		realPath, err := filepath.EvalSymlinks(path)
+		if err != nil || !isPathWithin(realRoot, realPath) {
+			return nil
+		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return nil
 		}
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(realPath)
 		if err != nil {
 			return nil
 		}

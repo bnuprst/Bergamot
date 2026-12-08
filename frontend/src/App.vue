@@ -5,6 +5,7 @@ import * as Workspace from '../bindings/bergamot/workspaceservice'
 import type { FileNode, NoteDocument, SearchResult, TagCount } from '../bindings/bergamot/models'
 import FileTreeItem from './components/FileTreeItem.vue'
 import MarkdownEditor from './components/MarkdownEditor.vue'
+import { NoteLifecycleController, type SaveState } from './noteLifecycle'
 
 const workspacePath = ref('')
 const tree = ref<FileNode[]>([])
@@ -17,7 +18,7 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 
 const activeNote = ref<NoteDocument | null>(null)
 const editorContent = ref('')
-const saveState = ref<'saved' | 'dirty' | 'saving'>('saved')
+const saveState = ref<SaveState>('saved')
 const statusError = ref('')
 
 const theme = ref<'dark' | 'light'>(
@@ -25,9 +26,32 @@ const theme = ref<'dark' | 'light'>(
 )
 const wysiwyg = ref(localStorage.getItem('bergamot-wysiwyg') !== 'false')
 
-let saveTimer: ReturnType<typeof setTimeout> | null = null
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let unsubWorkspace: (() => void) | null = null
+let unsubCloseRequested: (() => void) | null = null
+let unsubDiscardClose: (() => void) | null = null
+
+const lifecycle = new NoteLifecycleController({
+  readFile: (relPath) => Workspace.ReadFile(relPath),
+  saveFile: (relPath, content) => Workspace.SaveFile(relPath, content),
+  renameFile: (oldRelPath, newName) => Workspace.RenameFile(oldRelPath, newName),
+  deleteFile: (relPath) => Workspace.DeleteFile(relPath),
+  onAfterSave: async () => {
+    tags.value = (await Workspace.GetTags()) ?? []
+  },
+  onAfterMutate: () => refreshWorkspaceData(),
+  onStateChange: (next) => {
+    activeNote.value = next.activeNote
+    editorContent.value = next.editorContent
+    saveState.value = next.saveState
+  },
+  onError: (msg) => {
+    statusError.value = msg
+  },
+  onClearError: () => {
+    statusError.value = ''
+  },
+})
 
 const isFiltering = computed(() => searchQuery.value.trim().length > 0 || activeTag.value.length > 0)
 
@@ -83,12 +107,15 @@ async function refreshWorkspaceData() {
 }
 
 async function pickWorkspace() {
+  if (lifecycle.hasPendingSave()) {
+    const saved = await lifecycle.flushSave()
+    if (!saved) return
+  }
   statusError.value = ''
   try {
     const dir = await Workspace.PickWorkspace()
     if (dir) {
-      activeNote.value = null
-      editorContent.value = ''
+      lifecycle.clearActiveNote()
       activeTag.value = ''
       searchQuery.value = ''
       await refreshWorkspaceData()
@@ -99,47 +126,15 @@ async function pickWorkspace() {
 }
 
 async function openNote(relPath: string) {
-  if (saveState.value === 'dirty') {
-    await flushSave()
-  }
-  statusError.value = ''
-  try {
-    const doc = await Workspace.ReadFile(relPath)
-    activeNote.value = doc
-    editorContent.value = doc.content
-    saveState.value = 'saved'
-  } catch (err) {
-    statusError.value = `Failed to open ${relPath}: ${err}`
-  }
+  await lifecycle.openNote(relPath)
 }
 
-async function flushSave() {
-  if (saveTimer) {
-    clearTimeout(saveTimer)
-    saveTimer = null
-  }
-  if (!activeNote.value) return
-  const targetPath = activeNote.value.path
-  const content = editorContent.value
-  saveState.value = 'saving'
-  try {
-    await Workspace.SaveFile(targetPath, content)
-    saveState.value = 'saved'
-    // Refresh tag counts after save without disturbing editor focus
-    tags.value = (await Workspace.GetTags()) ?? []
-  } catch (err) {
-    saveState.value = 'dirty'
-    statusError.value = `Save failed: ${err}`
-  }
+async function flushSave(): Promise<boolean> {
+  return lifecycle.flushSave()
 }
 
 function onEditorChange(next: string) {
-  editorContent.value = next
-  saveState.value = 'dirty'
-  if (saveTimer) clearTimeout(saveTimer)
-  saveTimer = setTimeout(() => {
-    void flushSave()
-  }, 500)
+  lifecycle.onEditorChange(next)
 }
 
 async function createNote(dirRelPath = '') {
@@ -161,29 +156,12 @@ async function createNote(dirRelPath = '') {
 async function renameNote(relPath: string, currentName: string) {
   const next = window.prompt('Rename note:', currentName)
   if (!next?.trim() || next.trim() === currentName) return
-  try {
-    const newPath = await Workspace.RenameFile(relPath, next.trim())
-    await refreshWorkspaceData()
-    if (activeNote.value?.path === relPath) {
-      await openNote(newPath)
-    }
-  } catch (err) {
-    statusError.value = String(err)
-  }
+  await lifecycle.renameNote(relPath, next.trim())
 }
 
 async function deleteNote(relPath: string) {
   if (!window.confirm(`Delete "${relPath}"?`)) return
-  try {
-    await Workspace.DeleteFile(relPath)
-    if (activeNote.value?.path === relPath) {
-      activeNote.value = null
-      editorContent.value = ''
-    }
-    await refreshWorkspaceData()
-  } catch (err) {
-    statusError.value = String(err)
-  }
+  await lifecycle.deleteNote(relPath)
 }
 
 async function runSearch() {
@@ -230,20 +208,43 @@ watch([searchQuery, activeTag], () => {
   }, 120)
 })
 
+function onBeforeUnload() {
+  if (lifecycle.hasPendingSave()) {
+    void flushSave()
+  }
+}
+
 onMounted(async () => {
   applyTheme(theme.value)
   window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener('beforeunload', onBeforeUnload)
   unsubWorkspace = Events.On('workspace:changed', () => {
     void refreshWorkspaceData()
+  })
+  unsubCloseRequested = Events.On('app:close-requested', async (ev) => {
+    const id = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
+    let ok = false
+    try {
+      ok = await flushSave()
+    } catch {
+      ok = false
+    }
+    await Events.Emit('app:close-response', { id, ok })
+  })
+  unsubDiscardClose = Events.On('app:discard-and-close', () => {
+    lifecycle.setDiscardOnClose(true)
   })
   await refreshWorkspaceData()
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
-  if (saveTimer) clearTimeout(saveTimer)
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  lifecycle.dispose()
   if (searchTimer) clearTimeout(searchTimer)
   unsubWorkspace?.()
+  unsubCloseRequested?.()
+  unsubDiscardClose?.()
 })
 </script>
 

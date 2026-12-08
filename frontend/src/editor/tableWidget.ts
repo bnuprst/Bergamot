@@ -1,0 +1,1039 @@
+import { RangeSetBuilder, StateField, type EditorState } from '@codemirror/state'
+import { Decoration, type DecorationSet, EditorView, WidgetType } from '@codemirror/view'
+import { syntaxTree } from '@codemirror/language'
+import {
+  buildCellAndAppendRowChanges,
+  buildCellChange,
+  buildDeleteColumnChange,
+  buildDeleteRowChange,
+  buildInsertColumnChange,
+  buildInsertRowChange,
+  buildSetColumnAlignmentChange,
+  combineTableChanges,
+  parseMarkdownTable,
+  type CellAlign,
+  type CellOverride,
+  type ParsedCell,
+  type ParsedTable,
+  type TextChange,
+} from './tableModel.ts'
+
+const inlineTokenSource =
+  '(`+)([^`]+?)\\1|\\[([^\\]]+)\\]\\(([^)\\s]+)\\)|\\*\\*([^*]+)\\*\\*|(?<!\\w)__([^_]+)__(?!\\w)|~~([^~]+)~~|\\*([^*]+)\\*|(?<!\\w)_([^_]+)_(?!\\w)'
+
+export function appendInlineMarkdown(container: HTMLElement, text: string) {
+  let lastIndex = 0
+  const re = new RegExp(inlineTokenSource, 'g')
+  let match: RegExpExecArray | null
+
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)))
+    }
+
+    if (match[2] !== undefined) {
+      const code = document.createElement('code')
+      code.className = 'cm-live-inline-code'
+      code.textContent = match[2]
+      container.appendChild(code)
+    } else if (match[3] !== undefined && match[4] !== undefined) {
+      const a = document.createElement('a')
+      a.className = 'cm-live-link'
+      a.textContent = match[3]
+      a.title = match[4]
+      a.setAttribute('data-href', match[4])
+      container.appendChild(a)
+    } else if (match[5] !== undefined || match[6] !== undefined) {
+      const strong = document.createElement('strong')
+      strong.className = 'cm-live-strong'
+      appendInlineMarkdown(strong, match[5] ?? match[6])
+      container.appendChild(strong)
+    } else if (match[7] !== undefined) {
+      const del = document.createElement('del')
+      del.className = 'cm-live-strike'
+      appendInlineMarkdown(del, match[7])
+      container.appendChild(del)
+    } else if (match[8] !== undefined || match[9] !== undefined) {
+      const em = document.createElement('em')
+      em.className = 'cm-live-em'
+      appendInlineMarkdown(em, match[8] ?? match[9])
+      container.appendChild(em)
+    }
+
+    lastIndex = match.index + match[0].length
+  }
+
+  if (lastIndex < text.length) {
+    container.appendChild(document.createTextNode(text.slice(lastIndex)))
+  }
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+type IconName =
+  | 'plus'
+  | 'col-left'
+  | 'col-right'
+  | 'row-above'
+  | 'row-below'
+  | 'align-left'
+  | 'align-center'
+  | 'align-right'
+  | 'delete'
+
+const ICON_PATHS: Record<IconName, string[]> = {
+  plus: ['M8 3.25v9.5', 'M3.25 8h9.5'],
+  'col-left': [
+    'M10.5 3h2.25a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H10.5a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z',
+    'M4.75 5.25v5.5',
+    'M2 8h5.5',
+  ],
+  'col-right': [
+    'M3.25 3H5.5a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H3.25a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z',
+    'M11.25 5.25v5.5',
+    'M8.5 8H14',
+  ],
+  'row-above': [
+    'M3 10.5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v2.25a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V10.5Z',
+    'M8 2v5.5',
+    'M5.25 4.75h5.5',
+  ],
+  'row-below': [
+    'M3 3.25a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1V5.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.25Z',
+    'M8 8.5V14',
+    'M5.25 11.25h5.5',
+  ],
+  'align-left': ['M2.5 4h11', 'M2.5 8h7.5', 'M2.5 12h9.5'],
+  'align-center': ['M2.5 4h11', 'M4.25 8h7.5', 'M3.25 12h9.5'],
+  'align-right': ['M2.5 4h11', 'M6 8h7.5', 'M4 12h9.5'],
+  delete: ['M4.5 4.5l7 7', 'M11.5 4.5l-7 7'],
+}
+
+function createIcon(name: IconName): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, 'svg')
+  svg.setAttribute('viewBox', '0 0 16 16')
+  svg.setAttribute('width', '13')
+  svg.setAttribute('height', '13')
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('stroke', 'currentColor')
+  svg.setAttribute('stroke-width', '1.5')
+  svg.setAttribute('stroke-linecap', 'round')
+  svg.setAttribute('stroke-linejoin', 'round')
+  svg.setAttribute('aria-hidden', 'true')
+  for (const d of ICON_PATHS[name]) {
+    const path = document.createElementNS(SVG_NS, 'path')
+    path.setAttribute('d', d)
+    svg.appendChild(path)
+  }
+  return svg
+}
+
+type CellNavTarget = { row: number; col: number } | 'append-row'
+
+interface TableDomController {
+  parsed: ParsedTable
+  activeRow: number
+  activeCol: number
+  editing: {
+    rowIdx: number
+    colIdx: number
+    getRawText: () => string
+    detach: () => void
+    finish: (commit: boolean, nextTarget?: CellNavTarget) => void
+  } | null
+  positionControls: () => void
+  cleanup: () => void
+}
+
+const controllers = new WeakMap<HTMLElement, TableDomController>()
+let pendingCellFocus: { tableFrom: number; row: number; col: number } | null = null
+
+export class TableWidget extends WidgetType {
+  readonly source: string
+  readonly from: number
+  readonly to: number
+
+  constructor(source: string, from: number, to: number) {
+    super()
+    this.source = source
+    this.from = from
+    this.to = to
+  }
+
+  eq(other: TableWidget) {
+    return other.source === this.source && other.from === this.from && other.to === this.to
+  }
+
+  updateDOM(dom: HTMLElement): boolean {
+    const controller = controllers.get(dom)
+    if (!controller || !controller.editing) return false
+
+    const nextParsed = parseMarkdownTable(this.source, this.from)
+    if (!nextParsed) return false
+
+    // Keep the DOM (and active contentEditable caret) alive while typing in a cell
+    // as long as the table grid dimensions and column alignments haven't changed.
+    if (
+      nextParsed.rows.length !== controller.parsed.rows.length ||
+      nextParsed.colCount !== controller.parsed.colCount ||
+      nextParsed.alignments.some((a, i) => a !== controller.parsed.alignments[i])
+    ) {
+      return false
+    }
+
+    controller.parsed = nextParsed
+    controller.positionControls()
+    return true
+  }
+
+  destroy(dom: HTMLElement) {
+    const controller = controllers.get(dom)
+    controller?.cleanup()
+  }
+
+  toDOM(view: EditorView) {
+    const wrap = document.createElement('div')
+    wrap.className = 'cm-live-table-wrap'
+
+    const initialParsed = parseMarkdownTable(this.source, this.from)
+    if (!initialParsed) {
+      wrap.textContent = this.source
+      return wrap
+    }
+
+    const scrollBox = document.createElement('div')
+    scrollBox.className = 'cm-live-table-scroll'
+
+    const table = document.createElement('table')
+    table.className = 'cm-live-table'
+
+    const cellElements: HTMLTableCellElement[][] = []
+
+    const controller: TableDomController = {
+      parsed: initialParsed,
+      activeRow: 0,
+      activeCol: 0,
+      editing: null,
+      positionControls: () => {},
+      cleanup: () => {},
+    }
+    controllers.set(wrap, controller)
+
+    const getCell = (rowIdx: number, colIdx: number): ParsedCell | undefined => {
+      const row = rowIdx === 0 ? controller.parsed.headers : controller.parsed.rows[rowIdx - 1]
+      return row?.[colIdx]
+    }
+
+    const getRowCount = () => 1 + controller.parsed.rows.length
+
+    const renderCellContent = (el: HTMLTableCellElement, text: string) => {
+      el.textContent = ''
+      appendInlineMarkdown(el, text)
+    }
+
+    const placeCaretAtEnd = (el: HTMLElement) => {
+      const sel = window.getSelection()
+      if (!sel) return
+      const range = document.createRange()
+      range.selectNodeContents(el)
+      range.collapse(false)
+      sel.removeAllRanges()
+      sel.addRange(range)
+    }
+
+    const clearDangerPreview = () => {
+      for (const row of cellElements) {
+        for (const el of row) {
+          el.classList.remove('cm-live-cell-danger-preview')
+        }
+      }
+    }
+
+    const previewDangerColumn = (colIdx: number) => {
+      clearDangerPreview()
+      if (controller.parsed.colCount <= 1) return
+      for (const row of cellElements) {
+        row[colIdx]?.classList.add('cm-live-cell-danger-preview')
+      }
+    }
+
+    const previewDangerRow = (rowIdx: number) => {
+      clearDangerPreview()
+      if (rowIdx < 1) return
+      const row = cellElements[rowIdx]
+      if (!row) return
+      for (const el of row) {
+        el.classList.add('cm-live-cell-danger-preview')
+      }
+    }
+
+    const enterCellEdit = (rowIdx: number, colIdx: number) => {
+      const el = cellElements[rowIdx]?.[colIdx]
+      const cell = getCell(rowIdx, colIdx)
+      if (!el || !cell || el.contentEditable === 'true') return
+
+      controller.activeRow = rowIdx
+      controller.activeCol = colIdx
+      wrap.classList.add('cm-live-table-editing')
+
+      const initialText = cell.text
+      el.contentEditable = 'true'
+      el.classList.add('cm-live-cell-editing')
+      el.textContent = initialText
+      el.focus()
+      placeCaretAtEnd(el)
+
+      let finished = false
+
+      const getRawText = () => (el.textContent ?? '').replace(/\r?\n/g, ' ')
+
+      const syncCurrentValue = () => {
+        const change = buildCellChange(controller.parsed, rowIdx, colIdx, getRawText())
+        if (change) {
+          view.dispatch({ changes: change })
+        }
+      }
+
+      const detach = () => {
+        if (finished) return
+        finished = true
+        if (controller.editing?.detach === detach) {
+          controller.editing = null
+        }
+        el.contentEditable = 'false'
+        el.classList.remove('cm-live-cell-editing')
+        wrap.classList.remove('cm-live-table-editing')
+        el.removeEventListener('input', onInput)
+        el.removeEventListener('blur', onBlur)
+        el.removeEventListener('keydown', onKeyDown)
+        el.removeEventListener('paste', onPaste)
+      }
+
+      const finish = (commit: boolean, nextTarget?: CellNavTarget) => {
+        if (finished) return
+        const rawValue = getRawText().trim()
+        detach()
+
+        const tableFrom = controller.parsed.from
+
+        if (nextTarget === 'append-row') {
+          const changes = buildCellAndAppendRowChanges(
+            controller.parsed,
+            rowIdx,
+            colIdx,
+            commit ? rawValue : initialText
+          )
+          pendingCellFocus = { tableFrom, row: getRowCount(), col: 0 }
+          view.dispatch({ changes })
+          return
+        }
+
+        const finalText = commit ? rawValue : initialText
+        const change = buildCellChange(controller.parsed, rowIdx, colIdx, finalText)
+        if (change) {
+          if (nextTarget) {
+            pendingCellFocus = { tableFrom, row: nextTarget.row, col: nextTarget.col }
+          }
+          view.dispatch({ changes: change })
+          return
+        }
+
+        renderCellContent(el, getCell(rowIdx, colIdx)?.text ?? finalText)
+        if (nextTarget) {
+          enterCellEdit(nextTarget.row, nextTarget.col)
+        }
+      }
+
+      const onInput = () => {
+        syncCurrentValue()
+        controller.positionControls()
+      }
+
+      const onBlur = () => {
+        finish(true)
+      }
+
+      const onPaste = (e: ClipboardEvent) => {
+        e.preventDefault()
+        const text = (e.clipboardData?.getData('text/plain') ?? '').replace(/\r?\n/g, ' ')
+        document.execCommand('insertText', false, text)
+      }
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          e.stopPropagation()
+          finish(false)
+          return
+        }
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault()
+          e.stopPropagation()
+          const nextRow = rowIdx + 1
+          if (nextRow < getRowCount()) {
+            finish(true, { row: nextRow, col: colIdx })
+          } else {
+            finish(true)
+          }
+          return
+        }
+        if (e.key === 'Tab') {
+          e.preventDefault()
+          e.stopPropagation()
+          const totalCols = controller.parsed.colCount
+          if (e.shiftKey) {
+            if (colIdx > 0) {
+              finish(true, { row: rowIdx, col: colIdx - 1 })
+            } else if (rowIdx > 0) {
+              finish(true, { row: rowIdx - 1, col: totalCols - 1 })
+            } else {
+              finish(true)
+            }
+          } else {
+            if (colIdx + 1 < totalCols) {
+              finish(true, { row: rowIdx, col: colIdx + 1 })
+            } else if (rowIdx + 1 < getRowCount()) {
+              finish(true, { row: rowIdx + 1, col: 0 })
+            } else {
+              finish(true, 'append-row')
+            }
+          }
+        }
+      }
+
+      controller.editing = { rowIdx, colIdx, getRawText, detach, finish }
+      el.addEventListener('input', onInput)
+      el.addEventListener('blur', onBlur)
+      el.addEventListener('keydown', onKeyDown)
+      el.addEventListener('paste', onPaste)
+      controller.positionControls()
+    }
+
+    const bindCell = (
+      el: HTMLTableCellElement,
+      cell: ParsedCell,
+      rowIdx: number,
+      colIdx: number
+    ) => {
+      const align = initialParsed.alignments[colIdx]
+      if (align) el.style.textAlign = align
+      renderCellContent(el, cell.text)
+      el.addEventListener('mouseenter', () => {
+        if (controller.editing) return
+        if (controller.activeRow !== rowIdx || controller.activeCol !== colIdx) {
+          controller.activeRow = rowIdx
+          controller.activeCol = colIdx
+          clearDangerPreview()
+          controller.positionControls()
+        }
+      })
+      el.addEventListener('mousedown', (e) => {
+        if (el.contentEditable === 'true') return
+        e.preventDefault()
+        e.stopPropagation()
+        if (controller.editing) {
+          controller.editing.finish(true, { row: rowIdx, col: colIdx })
+        } else {
+          enterCellEdit(rowIdx, colIdx)
+        }
+      })
+    }
+
+    const thead = document.createElement('thead')
+    const headTr = document.createElement('tr')
+    const headEls: HTMLTableCellElement[] = []
+    initialParsed.headers.forEach((cell, colIdx) => {
+      const th = document.createElement('th')
+      bindCell(th, cell, 0, colIdx)
+      headTr.appendChild(th)
+      headEls.push(th)
+    })
+    cellElements.push(headEls)
+    thead.appendChild(headTr)
+    table.appendChild(thead)
+
+    if (initialParsed.rows.length > 0) {
+      const tbody = document.createElement('tbody')
+      initialParsed.rows.forEach((row, bodyRowIdx) => {
+        const tr = document.createElement('tr')
+        const rowEls: HTMLTableCellElement[] = []
+        const rowIdx = bodyRowIdx + 1
+        row.forEach((cell, colIdx) => {
+          const td = document.createElement('td')
+          bindCell(td, cell, rowIdx, colIdx)
+          tr.appendChild(td)
+          rowEls.push(td)
+        })
+        cellElements.push(rowEls)
+        tbody.appendChild(tr)
+      })
+      table.appendChild(tbody)
+    }
+
+    scrollBox.appendChild(table)
+    wrap.appendChild(scrollBox)
+
+    // Helper for Zettlr-style structural edits that preserve active cell edits atomically
+    const runStructuralAction = (
+      buildChanges: (parsed: ParsedTable, editingSnapshot?: CellOverride) => TextChange[],
+      getNextFocus: (parsed: ParsedTable, editingSnapshot?: CellOverride) => {
+        row: number
+        col: number
+      } | null
+    ) => {
+      clearDangerPreview()
+      const editingSnapshot: CellOverride | undefined = controller.editing
+        ? {
+            rowIdx: controller.editing.rowIdx,
+            colIdx: controller.editing.colIdx,
+            text: controller.editing.getRawText(),
+          }
+        : undefined
+
+      const changes = buildChanges(controller.parsed, editingSnapshot)
+      if (changes.length === 0) return
+
+      const nextFocus = getNextFocus(controller.parsed, editingSnapshot)
+      const tableFrom = controller.parsed.from
+
+      if (controller.editing) {
+        controller.editing.detach()
+      }
+
+      if (nextFocus) {
+        pendingCellFocus = {
+          tableFrom,
+          row: nextFocus.row,
+          col: nextFocus.col,
+        }
+      }
+
+      view.dispatch({ changes })
+    }
+
+    const createControlButton = (
+      icon: IconName,
+      title: string,
+      onAction: () => void,
+      className = 'cm-live-table-btn'
+    ): HTMLButtonElement => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.tabIndex = -1
+      btn.className = className
+      btn.title = title
+      btn.setAttribute('aria-label', title)
+      btn.appendChild(createIcon(icon))
+      btn.addEventListener('mousedown', (e) => {
+        e.preventDefault()
+        e.stopPropagation()
+      })
+      btn.addEventListener('click', (e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        if (btn.disabled) return
+        onAction()
+      })
+      return btn
+    }
+
+    const createSeparator = () => {
+      const sep = document.createElement('span')
+      sep.className = 'cm-live-table-sep'
+      sep.setAttribute('aria-hidden', 'true')
+      return sep
+    }
+
+    // Top edge bar: column controls (insert left/right, alignment, delete column)
+    const topBar = document.createElement('div')
+    topBar.className = 'cm-live-table-bar cm-live-table-bar-top'
+    topBar.setAttribute('role', 'toolbar')
+    topBar.setAttribute('aria-label', 'Column controls')
+
+    const insertColLeftBtn = createControlButton('col-left', 'Insert column left', () => {
+      const col = controller.activeCol
+      runStructuralAction(
+        (parsed, snap) => {
+          const ch = buildInsertColumnChange(parsed, col, snap)
+          return ch ? [ch] : []
+        },
+        (_parsed, snap) => ({ row: snap ? snap.rowIdx : controller.activeRow, col })
+      )
+    })
+
+    const insertColRightBtn = createControlButton('col-right', 'Insert column right', () => {
+      const col = controller.activeCol + 1
+      runStructuralAction(
+        (parsed, snap) => {
+          const ch = buildInsertColumnChange(parsed, col, snap)
+          return ch ? [ch] : []
+        },
+        (_parsed, snap) => ({ row: snap ? snap.rowIdx : controller.activeRow, col })
+      )
+    })
+
+    const makeAlignButton = (icon: IconName, align: Exclude<CellAlign, null>, label: string) =>
+      createControlButton(icon, label, () => {
+        const col = controller.activeCol
+        runStructuralAction(
+          (parsed, snap) => {
+            const current = parsed.alignments[col] ?? null
+            const nextAlign: CellAlign = current === align ? null : align
+            const alignChange = buildSetColumnAlignmentChange(parsed, col, nextAlign)
+            if (!alignChange) return []
+            const cellChange = snap
+              ? buildCellChange(parsed, snap.rowIdx, snap.colIdx, snap.text)
+              : null
+            return combineTableChanges(cellChange, alignChange)
+          },
+          (_parsed, snap) => (snap ? { row: snap.rowIdx, col: snap.colIdx } : null)
+        )
+      })
+
+    const alignLeftBtn = makeAlignButton('align-left', 'left', 'Align column left')
+    const alignCenterBtn = makeAlignButton('align-center', 'center', 'Align column center')
+    const alignRightBtn = makeAlignButton('align-right', 'right', 'Align column right')
+
+    const deleteColBtn = createControlButton(
+      'delete',
+      'Delete column',
+      () => {
+        const col = controller.activeCol
+        runStructuralAction(
+          (parsed, snap) => {
+            const safeSnap = snap && snap.colIdx !== col ? snap : undefined
+            const ch = buildDeleteColumnChange(parsed, col, safeSnap)
+            return ch ? [ch] : []
+          },
+          (parsed, snap) =>
+            snap ? { row: snap.rowIdx, col: Math.min(col, parsed.colCount - 2) } : null
+        )
+      },
+      'cm-live-table-btn cm-live-table-btn-danger'
+    )
+    deleteColBtn.addEventListener('mouseenter', () => previewDangerColumn(controller.activeCol))
+    deleteColBtn.addEventListener('mouseleave', clearDangerPreview)
+
+    topBar.append(
+      insertColLeftBtn,
+      insertColRightBtn,
+      createSeparator(),
+      alignLeftBtn,
+      alignCenterBtn,
+      alignRightBtn,
+      createSeparator(),
+      deleteColBtn
+    )
+
+    // Left edge bar: row controls (insert above, delete row, insert below)
+    const leftBar = document.createElement('div')
+    leftBar.className = 'cm-live-table-bar cm-live-table-bar-left'
+    leftBar.setAttribute('role', 'toolbar')
+    leftBar.setAttribute('aria-label', 'Row controls')
+
+    const insertRowAboveBtn = createControlButton('row-above', 'Insert row above', () => {
+      const targetRow = controller.activeRow
+      if (targetRow < 1) return
+      runStructuralAction(
+        (parsed, snap) => {
+          const insertChange = buildInsertRowChange(parsed, targetRow)
+          if (!insertChange) return []
+          const cellChange = snap
+            ? buildCellChange(parsed, snap.rowIdx, snap.colIdx, snap.text)
+            : null
+          return combineTableChanges(cellChange, insertChange)
+        },
+        (_parsed, snap) => ({ row: targetRow, col: snap ? snap.colIdx : controller.activeCol })
+      )
+    })
+
+    const deleteRowBtn = createControlButton(
+      'delete',
+      'Delete row',
+      () => {
+        const targetRow = controller.activeRow
+        if (targetRow < 1) return
+        runStructuralAction(
+          (parsed, snap) => {
+            const deleteChange = buildDeleteRowChange(parsed, targetRow)
+            if (!deleteChange) return []
+            const cellChange =
+              snap && snap.rowIdx !== targetRow
+                ? buildCellChange(parsed, snap.rowIdx, snap.colIdx, snap.text)
+                : null
+            return combineTableChanges(cellChange, deleteChange)
+          },
+          (parsed, snap) => {
+            if (!snap) return null
+            const remainingMaxRow = Math.max(0, parsed.rows.length - 1)
+            return { row: Math.min(targetRow, remainingMaxRow), col: snap.colIdx }
+          }
+        )
+      },
+      'cm-live-table-btn cm-live-table-btn-danger'
+    )
+    deleteRowBtn.addEventListener('mouseenter', () => previewDangerRow(controller.activeRow))
+    deleteRowBtn.addEventListener('mouseleave', clearDangerPreview)
+
+    const insertRowBelowBtn = createControlButton('row-below', 'Insert row below', () => {
+      const targetRow = controller.activeRow + 1
+      runStructuralAction(
+        (parsed, snap) => {
+          const insertChange = buildInsertRowChange(parsed, targetRow)
+          if (!insertChange) return []
+          const cellChange = snap
+            ? buildCellChange(parsed, snap.rowIdx, snap.colIdx, snap.text)
+            : null
+          return combineTableChanges(cellChange, insertChange)
+        },
+        (_parsed, snap) => ({ row: targetRow, col: snap ? snap.colIdx : controller.activeCol })
+      )
+    })
+
+    leftBar.append(insertRowAboveBtn, deleteRowBtn, insertRowBelowBtn)
+
+    // Right edge quick "+" button: append column at end of table
+    const addColEndBtn = createControlButton(
+      'plus',
+      'Add column',
+      () => {
+        runStructuralAction(
+          (parsed, snap) => {
+            const ch = buildInsertColumnChange(parsed, parsed.colCount, snap)
+            return ch ? [ch] : []
+          },
+          (parsed, snap) => ({ row: snap ? snap.rowIdx : 0, col: parsed.colCount })
+        )
+      },
+      'cm-live-table-edge-add cm-live-table-edge-add-right'
+    )
+
+    // Bottom edge quick "+" button: append row at end of table
+    const addRowEndBtn = createControlButton(
+      'plus',
+      'Add row',
+      () => {
+        runStructuralAction(
+          (parsed, snap) => {
+            const insertChange = buildInsertRowChange(parsed, parsed.rows.length + 1)
+            if (!insertChange) return []
+            const cellChange = snap
+              ? buildCellChange(parsed, snap.rowIdx, snap.colIdx, snap.text)
+              : null
+            return combineTableChanges(cellChange, insertChange)
+          },
+          (parsed) => ({ row: parsed.rows.length + 1, col: 0 })
+        )
+      },
+      'cm-live-table-edge-add cm-live-table-edge-add-bottom'
+    )
+
+    wrap.append(topBar, leftBar, addColEndBtn, addRowEndBtn)
+
+    const positionControls = () => {
+      const rowIdx = Math.min(controller.activeRow, Math.max(0, cellElements.length - 1))
+      const colIdx = Math.min(controller.activeCol, Math.max(0, controller.parsed.colCount - 1))
+      controller.activeRow = rowIdx
+      controller.activeCol = colIdx
+
+      const cellEl = cellElements[rowIdx]?.[colIdx]
+      if (!cellEl) return
+
+      const wrapRect = wrap.getBoundingClientRect()
+      const cellRect = cellEl.getBoundingClientRect()
+      if (wrapRect.width > 0 && cellRect.width > 0) {
+        const colCenterX = cellRect.left - wrapRect.left + cellRect.width / 2
+        const topWidth = topBar.offsetWidth || 184
+        const maxLeft = Math.max(0, wrapRect.width - topWidth)
+        const clampedLeft = Math.max(0, Math.min(maxLeft, colCenterX - topWidth / 2))
+        topBar.style.left = `${Math.round(clampedLeft)}px`
+
+        const rowCenterY = cellRect.top - wrapRect.top + cellRect.height / 2
+        const leftHeight = leftBar.offsetHeight || 72
+        leftBar.style.top = `${Math.round(rowCenterY - leftHeight / 2)}px`
+      }
+
+      const align = controller.parsed.alignments[colIdx] ?? null
+      alignLeftBtn.classList.toggle('is-active', align === 'left')
+      alignLeftBtn.setAttribute('aria-pressed', String(align === 'left'))
+      alignCenterBtn.classList.toggle('is-active', align === 'center')
+      alignCenterBtn.setAttribute('aria-pressed', String(align === 'center'))
+      alignRightBtn.classList.toggle('is-active', align === 'right')
+      alignRightBtn.setAttribute('aria-pressed', String(align === 'right'))
+
+      deleteColBtn.disabled = controller.parsed.colCount <= 1
+      insertRowAboveBtn.disabled = rowIdx === 0
+      deleteRowBtn.disabled = rowIdx === 0
+    }
+
+    controller.positionControls = positionControls
+
+    const onScroll = () => positionControls()
+    const onWrapEnter = () => positionControls()
+    const onWrapLeave = () => clearDangerPreview()
+
+    scrollBox.addEventListener('scroll', onScroll, { passive: true })
+    wrap.addEventListener('mouseenter', onWrapEnter)
+    wrap.addEventListener('mouseleave', onWrapLeave)
+
+    let resizeObserver: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        positionControls()
+      })
+      resizeObserver.observe(table)
+    }
+
+    controller.cleanup = () => {
+      scrollBox.removeEventListener('scroll', onScroll)
+      wrap.removeEventListener('mouseenter', onWrapEnter)
+      wrap.removeEventListener('mouseleave', onWrapLeave)
+      resizeObserver?.disconnect()
+      resizeObserver = null
+    }
+
+    if (pendingCellFocus && pendingCellFocus.tableFrom === this.from) {
+      const target = pendingCellFocus
+      pendingCellFocus = null
+      requestAnimationFrame(() => {
+        enterCellEdit(target.row, target.col)
+      })
+    } else if (typeof requestAnimationFrame !== 'undefined') {
+      requestAnimationFrame(() => {
+        positionControls()
+      })
+    }
+
+    return wrap
+  }
+
+  ignoreEvent() {
+    return true
+  }
+}
+
+function buildTableDecorations(state: EditorState): DecorationSet {
+  const builder = new RangeSetBuilder<Decoration>()
+  syntaxTree(state).iterate({
+    enter(node) {
+      if (node.name !== 'Table') return
+      const source = state.doc.sliceString(node.from, node.to)
+      if (!parseMarkdownTable(source, node.from)) return false
+      builder.add(
+        node.from,
+        node.to,
+        Decoration.replace({
+          widget: new TableWidget(source, node.from, node.to),
+          block: true,
+        })
+      )
+      return false
+    },
+  })
+  return builder.finish()
+}
+
+export const tablePreviewField = StateField.define<DecorationSet>({
+  create(state) {
+    return buildTableDecorations(state)
+  },
+  update(decos, tr) {
+    if (tr.docChanged || syntaxTree(tr.state) !== syntaxTree(tr.startState)) {
+      return buildTableDecorations(tr.state)
+    }
+    return decos
+  },
+  provide: (f) => EditorView.decorations.from(f),
+})
+
+export const tablePreviewTheme = EditorView.baseTheme({
+  '.cm-live-table-wrap': {
+    position: 'relative',
+    margin: '20px 0',
+    overflow: 'visible',
+  },
+  '.cm-live-table-scroll': {
+    overflowX: 'auto',
+    border: '1px solid var(--border)',
+    borderRadius: '8px',
+    backgroundColor: 'var(--bg)',
+  },
+  '.cm-live-table': {
+    width: '100%',
+    borderCollapse: 'collapse',
+    fontSize: '0.92em',
+    lineHeight: '1.55',
+    whiteSpace: 'normal',
+    wordBreak: 'normal',
+    overflowWrap: 'break-word',
+    cursor: 'text',
+  },
+  '.cm-live-table th': {
+    textAlign: 'left',
+    fontWeight: '600',
+    color: 'var(--text)',
+    backgroundColor: 'var(--bg-elevated)',
+    padding: '8px 12px',
+    minWidth: '96px',
+    borderBottom: '1px solid var(--border)',
+    borderRight: '1px solid var(--border)',
+    whiteSpace: 'nowrap',
+  },
+  '.cm-live-table td': {
+    padding: '8px 12px',
+    minWidth: '96px',
+    borderBottom: '1px solid var(--border)',
+    borderRight: '1px solid var(--border)',
+    verticalAlign: 'top',
+    color: 'var(--text)',
+  },
+  '.cm-live-table th:last-child, .cm-live-table td:last-child': {
+    borderRight: 'none',
+  },
+  '.cm-live-table tbody tr:last-child td': {
+    borderBottom: 'none',
+  },
+  '.cm-live-table tbody tr:hover': {
+    backgroundColor: 'var(--bg-hover)',
+  },
+  '.cm-live-table .cm-live-cell-editing': {
+    outline: '2px solid var(--accent)',
+    outlineOffset: '-2px',
+    backgroundColor: 'var(--bg-active)',
+    whiteSpace: 'pre-wrap',
+  },
+  '.cm-live-table .cm-live-cell-danger-preview': {
+    backgroundColor: 'color-mix(in srgb, var(--danger) 15%, transparent) !important',
+  },
+  '.cm-live-table .cm-live-inline-code': {
+    wordBreak: 'break-word',
+  },
+
+  // Zettlr-style floating edge controls
+  '.cm-live-table-bar, .cm-live-table-edge-add': {
+    position: 'absolute',
+    zIndex: '20',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'var(--bg-elevated)',
+    border: '1px solid var(--border)',
+    borderRadius: '6px',
+    boxShadow: '0 2px 8px rgba(0, 0, 0, 0.18)',
+    opacity: '0',
+    pointerEvents: 'none',
+    transition: 'opacity 0.14s ease, border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease',
+    userSelect: 'none',
+  },
+  '.cm-live-table-wrap:hover .cm-live-table-bar, .cm-live-table-wrap:hover .cm-live-table-edge-add, .cm-live-table-wrap.cm-live-table-editing .cm-live-table-bar, .cm-live-table-wrap.cm-live-table-editing .cm-live-table-edge-add':
+    {
+      opacity: '1',
+      pointerEvents: 'auto',
+    },
+  '.cm-live-table-bar-top': {
+    top: '-32px',
+    left: '0px',
+    padding: '2px',
+    gap: '1px',
+  },
+  // Invisible hover bridges so moving from table to edge controls never breaks :hover
+  '.cm-live-table-bar-top::after': {
+    content: '""',
+    position: 'absolute',
+    left: '-4px',
+    right: '-4px',
+    bottom: '-8px',
+    height: '8px',
+  },
+  '.cm-live-table-bar-left': {
+    left: '-32px',
+    top: '0px',
+    flexDirection: 'column',
+    padding: '2px',
+    gap: '1px',
+  },
+  '.cm-live-table-bar-left::after': {
+    content: '""',
+    position: 'absolute',
+    top: '-4px',
+    bottom: '-4px',
+    right: '-8px',
+    width: '8px',
+  },
+  '.cm-live-table-edge-add': {
+    color: 'var(--text-muted)',
+    padding: '0',
+    cursor: 'pointer',
+  },
+  '.cm-live-table-edge-add-right': {
+    right: '-28px',
+    top: '50%',
+    transform: 'translateY(-50%)',
+    width: '22px',
+    height: '32px',
+  },
+  '.cm-live-table-edge-add-right::after': {
+    content: '""',
+    position: 'absolute',
+    top: '-6px',
+    bottom: '-6px',
+    left: '-8px',
+    width: '8px',
+  },
+  '.cm-live-table-edge-add-bottom': {
+    bottom: '-24px',
+    left: '50%',
+    transform: 'translateX(-50%)',
+    width: '36px',
+    height: '20px',
+  },
+  '.cm-live-table-edge-add-bottom::after': {
+    content: '""',
+    position: 'absolute',
+    left: '-6px',
+    right: '-6px',
+    top: '-8px',
+    height: '8px',
+  },
+  '.cm-live-table-btn': {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '22px',
+    height: '22px',
+    padding: '0',
+    border: 'none',
+    borderRadius: '4px',
+    backgroundColor: 'transparent',
+    color: 'var(--text-muted)',
+    cursor: 'pointer',
+    transition: 'background-color 0.1s ease, color 0.1s ease',
+  },
+  '.cm-live-table-btn:hover:not(:disabled)': {
+    backgroundColor: 'var(--bg-hover)',
+    color: 'var(--text)',
+  },
+  '.cm-live-table-edge-add:hover:not(:disabled)': {
+    backgroundColor: 'var(--bg-hover)',
+    borderColor: 'var(--accent)',
+    color: 'var(--accent)',
+  },
+  '.cm-live-table-btn.is-active': {
+    backgroundColor: 'var(--accent-soft)',
+    color: 'var(--accent)',
+  },
+  '.cm-live-table-btn-danger:hover:not(:disabled)': {
+    backgroundColor: 'color-mix(in srgb, var(--danger) 16%, transparent)',
+    color: 'var(--danger)',
+  },
+  '.cm-live-table-btn:disabled': {
+    opacity: '0.32',
+    cursor: 'not-allowed',
+  },
+  '.cm-live-table-sep': {
+    width: '1px',
+    height: '14px',
+    backgroundColor: 'var(--border)',
+    margin: '0 2px',
+  },
+})

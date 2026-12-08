@@ -8,6 +8,7 @@ import {
   WidgetType,
 } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
+import { tablePreviewField, tablePreviewTheme } from './tableWidget'
 
 class CheckboxWidget extends WidgetType {
   constructor(
@@ -128,6 +129,12 @@ function buildDecorations(view: EditorView): DecorationSet {
         const name = node.name
         const active = selectionTouches(state, node.from, node.to)
 
+        // Tables are always rendered by the block TableWidget in Live mode
+        if (name === 'Table') {
+          fencedRanges.push({ from: node.from, to: node.to })
+          return false
+        }
+
         // ATX Headings (# .. ######)
         if (name.startsWith('ATXHeading')) {
           const level = Number(name.slice('ATXHeading'.length))
@@ -201,7 +208,6 @@ function buildDecorations(view: EditorView): DecorationSet {
           const url = urlNode ? state.doc.sliceString(urlNode.from, urlNode.to) : ''
           const linkMarks = node.node.getChildren('LinkMark')
           if (!active && linkMarks.length >= 2) {
-            // Hide leading '[' and trailing '](url)'
             const openBracket = linkMarks[0]
             const closeBracket = linkMarks[1]
             decos.push({ from: openBracket.from, to: openBracket.to, deco: hideDeco })
@@ -267,8 +273,10 @@ function buildDecorations(view: EditorView): DecorationSet {
         // Bullet list marker (- / *)
         if (name === 'ListMark') {
           const markText = state.doc.sliceString(node.from, node.to)
-          if ((markText === '-' || markText === '*' || markText === '+') && !lineHasSelection(state, node.from)) {
-            // If this list item is a task list, hide the bullet so only the checkbox shows
+          if (
+            (markText === '-' || markText === '*' || markText === '+') &&
+            !lineHasSelection(state, node.from)
+          ) {
             const rest = state.doc.sliceString(node.to, node.to + 4)
             if (/^\s\[[ xX]\]/.test(rest)) {
               decos.push({ from: node.from, to: node.to + 1, deco: hideDeco })
@@ -302,7 +310,7 @@ function buildDecorations(view: EditorView): DecorationSet {
       },
     })
 
-    // Highlight inline #tags outside fenced code blocks
+    // Highlight inline #tags outside fenced code blocks and tables
     const slice = state.doc.sliceString(from, to)
     inlineTagRe.lastIndex = 0
     let match: RegExpExecArray | null
@@ -336,7 +344,12 @@ const livePreviewPlugin = ViewPlugin.fromClass(
     }
 
     update(update: ViewUpdate) {
-      if (update.docChanged || update.selectionSet || update.viewportChanged) {
+      if (
+        update.docChanged ||
+        update.selectionSet ||
+        update.viewportChanged ||
+        syntaxTree(update.state) !== syntaxTree(update.startState)
+      ) {
         this.decorations = buildDecorations(update.view)
       }
     }
@@ -453,5 +466,5 @@ const livePreviewTheme = EditorView.baseTheme({
 })
 
 export function livePreviewExtension(): Extension {
-  return [livePreviewPlugin, livePreviewTheme]
+  return [tablePreviewField, livePreviewPlugin, livePreviewTheme, tablePreviewTheme]
 }

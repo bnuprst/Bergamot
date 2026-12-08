@@ -39,9 +39,9 @@ const baseTheme = EditorView.theme({
     padding: '28px 0 80px',
   },
   '.cm-content': {
-    maxWidth: '76ch',
+    maxWidth: '1080px',
     margin: '0 auto',
-    padding: '0 32px',
+    padding: '0 40px',
     caretColor: 'var(--accent)',
   },
   '.cm-gutters': {

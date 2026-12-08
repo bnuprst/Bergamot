@@ -3,8 +3,10 @@ package main
 import (
 	"embed"
 	"log"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 //go:embed all:frontend/dist
@@ -12,6 +14,9 @@ var assets embed.FS
 
 func init() {
 	application.RegisterEvent[string]("workspace:changed")
+	application.RegisterEvent[string]("app:close-requested")
+	application.RegisterEvent[CloseResponse]("app:close-response")
+	application.RegisterEvent[string]("app:discard-and-close")
 }
 
 func main() {
@@ -33,7 +38,7 @@ func main() {
 
 	workspace.SetApp(app)
 
-	app.Window.NewWithOptions(application.WebviewWindowOptions{
+	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Title:            "Bergamot",
 		Width:            1180,
 		Height:           760,
@@ -41,6 +46,45 @@ func main() {
 		MinHeight:        480,
 		BackgroundColour: application.NewRGB(24, 24, 27),
 		URL:              "/",
+	})
+
+	coordinator := &closeCoordinator{
+		timeout: 5 * time.Second,
+		emitCloseRequest: func(id string) {
+			app.Event.Emit("app:close-requested", id)
+		},
+		closeWindow: func() {
+			win.Close()
+		},
+		discardAndClose: func() {
+			workspace.SetDiscarding(true)
+			app.Event.Emit("app:discard-and-close", "")
+			win.Close()
+		},
+		showUnsavedDialog: func(message string, onDiscard func()) {
+			dlg := app.Dialog.Question().
+				SetTitle("Unsaved Changes").
+				SetMessage(message)
+			keepBtn := dlg.AddButton("Keep Open")
+			keepBtn.SetAsDefault()
+			keepBtn.SetAsCancel()
+			discardBtn := dlg.AddButton("Discard & Close")
+			discardBtn.OnClick(onDiscard)
+			dlg.AttachToWindow(win)
+			dlg.Show()
+		},
+	}
+
+	app.Event.On("app:close-response", func(e *application.CustomEvent) {
+		if resp, ok := parseCloseResponse(e.Data); ok {
+			coordinator.OnCloseResponse(resp)
+		}
+	})
+
+	win.RegisterHook(events.Common.WindowClosing, func(event *application.WindowEvent) {
+		if coordinator.OnWindowClosing() {
+			event.Cancel()
+		}
 	})
 
 	if err := app.Run(); err != nil {
