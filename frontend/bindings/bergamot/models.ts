@@ -92,6 +92,18 @@ export interface NoteDocument {
     "tags": string[] | null;
     "wordCount": number;
     "modTime": number;
+    "contentHash"?: string;
+}
+
+/**
+ * SaveFileResult describes the outcome of a version-checked file save.
+ */
+export interface SaveFileResult {
+    "saved": boolean;
+    "conflict"?: boolean;
+    "missing"?: boolean;
+    "contentHash"?: string;
+    "modTime"?: number;
 }
 
 /**

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -55,6 +57,16 @@ type NoteDocument struct {
 	Tags          []string `json:"tags"`
 	WordCount     int      `json:"wordCount"`
 	ModTime       int64    `json:"modTime"`
+	ContentHash   string   `json:"contentHash,omitempty"`
+}
+
+// SaveFileResult describes the outcome of a version-checked file save.
+type SaveFileResult struct {
+	Saved       bool   `json:"saved"`
+	Conflict    bool   `json:"conflict,omitempty"`
+	Missing     bool   `json:"missing,omitempty"`
+	ContentHash string `json:"contentHash,omitempty"`
+	ModTime     int64  `json:"modTime,omitempty"`
 }
 
 // TagCount represents a tag and how many notes contain it.
@@ -715,24 +727,91 @@ func (s *WorkspaceService) ReadFile(targetPath string) (NoteDocument, error) {
 		Tags:          tags,
 		WordCount:     countWords(content),
 		ModTime:       info.ModTime().UnixMilli(),
+		ContentHash:   sha256Hex(raw),
 	}, nil
+}
+
+func sha256Hex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // SaveFile writes updated content to a file and updates the index immediately.
 func (s *WorkspaceService) SaveFile(targetPath string, content string) error {
+	_, err := s.SaveFileChecked(targetPath, content, "", true, false)
+	return err
+}
+
+// SaveFileChecked writes updated content to a file, optionally verifying that the
+// on-disk content still matches expectedHash before overwriting, or using an atomic
+// create-only write (O_CREATE|O_EXCL) when recreating a deleted file.
+func (s *WorkspaceService) SaveFileChecked(targetPath string, content string, expectedHash string, force bool, createOnly bool) (SaveFileResult, error) {
 	s.fileOpMu.Lock()
 	defer s.fileOpMu.Unlock()
 
 	if s.discarding.Load() {
-		return nil
+		return SaveFileResult{Saved: false}, nil
 	}
 	fullPath, canonKey, wsRoot, isStandalone, err := s.resolvePath(targetPath)
 	if err != nil {
-		return err
+		return SaveFileResult{}, err
 	}
-	if err := os.WriteFile(fullPath, []byte(content), 0o644); err != nil {
-		return err
+
+	raw := []byte(content)
+
+	if createOnly {
+		f, openErr := os.OpenFile(fullPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if openErr != nil {
+			if os.IsExist(openErr) {
+				var diskHash string
+				if existingRaw, rerr := os.ReadFile(fullPath); rerr == nil {
+					diskHash = sha256Hex(existingRaw)
+				}
+				return SaveFileResult{
+					Saved:       false,
+					Conflict:    true,
+					Missing:     false,
+					ContentHash: diskHash,
+				}, nil
+			}
+			return SaveFileResult{}, openErr
+		}
+		_, writeErr := f.Write(raw)
+		closeErr := f.Close()
+		if writeErr != nil {
+			return SaveFileResult{}, writeErr
+		}
+		if closeErr != nil {
+			return SaveFileResult{}, closeErr
+		}
+	} else {
+		if !force && expectedHash != "" {
+			existingRaw, readErr := os.ReadFile(fullPath)
+			if readErr != nil {
+				if os.IsNotExist(readErr) {
+					return SaveFileResult{
+						Saved:    false,
+						Conflict: true,
+						Missing:  true,
+					}, nil
+				}
+				return SaveFileResult{}, readErr
+			}
+			diskHash := sha256Hex(existingRaw)
+			if diskHash != expectedHash {
+				return SaveFileResult{
+					Saved:       false,
+					Conflict:    true,
+					ContentHash: diskHash,
+				}, nil
+			}
+		}
+
+		if err := os.WriteFile(fullPath, raw, 0o644); err != nil {
+			return SaveFileResult{}, err
+		}
 	}
+
 	info, _ := os.Stat(fullPath)
 	var modTime int64
 	if info != nil {
@@ -751,7 +830,11 @@ func (s *WorkspaceService) SaveFile(targetPath string, content string) error {
 	s.notes[canonKey] = note
 	s.indexEpoch++
 	s.mu.Unlock()
-	return nil
+	return SaveFileResult{
+		Saved:       true,
+		ContentHash: sha256Hex(raw),
+		ModTime:     modTime,
+	}, nil
 }
 
 // CreateFile creates a new Markdown note inside dirPath (a workspace/folder path, relative path, or empty for first workspace root).

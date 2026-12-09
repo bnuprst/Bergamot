@@ -39,6 +39,8 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 const activeNote = ref<NoteDocument | null>(null)
 const editorContent = ref('')
 const saveState = ref<SaveState>('saved')
+const externalConflict = ref(false)
+const externalDeleted = ref(false)
 const statusError = ref('')
 const statusNotice = ref('')
 const exportDialogOpen = ref(false)
@@ -239,17 +241,29 @@ let unsubDiscardClose: (() => void) | null = null
 
 const lifecycle = new NoteLifecycleController({
   readFile: (targetPath) => Workspace.ReadFile(targetPath),
-  saveFile: (targetPath, content) => Workspace.SaveFile(targetPath, content),
+  saveFile: (targetPath, content, options) =>
+    Workspace.SaveFileChecked(
+      targetPath,
+      content,
+      options?.expectedHash ?? '',
+      options?.force === true,
+      options?.createOnly === true
+    ),
   renameFile: (oldPath, newName) => Workspace.RenameFile(oldPath, newName),
   deleteFile: (targetPath) => Workspace.DeleteFile(targetPath),
   onAfterSave: async () => {
     tags.value = (await Workspace.GetTags()) ?? []
   },
   onAfterMutate: () => refreshWorkspaceData(),
+  onExternalReload: () => {
+    showStatusNotice('Reloaded changes from disk')
+  },
   onStateChange: (next) => {
     activeNote.value = next.activeNote
     editorContent.value = next.editorContent
     saveState.value = next.saveState
+    externalConflict.value = next.externalConflict
+    externalDeleted.value = next.externalDeleted
   },
   onError: (msg) => {
     statusError.value = msg
@@ -468,6 +482,26 @@ function onEditorChange(next: string) {
   lifecycle.onEditorChange(next)
 }
 
+async function reloadActiveNoteFromDisk() {
+  await lifecycle.reloadFromDisk({ force: true })
+}
+
+async function keepLocalNoteChanges() {
+  await lifecycle.keepLocalChanges()
+}
+
+async function recreateDeletedNote() {
+  await lifecycle.recreateDeletedFile()
+}
+
+async function acceptExternalNoteDeletion() {
+  await lifecycle.acceptExternalDeletion()
+}
+
+function onWindowFocus() {
+  void lifecycle.reloadFromDisk()
+}
+
 function defaultNewNoteDir(): string {
   if (activeNote.value && !activeNote.value.isStandalone && activeNote.value.workspacePath) {
     return activeNote.value.workspacePath
@@ -678,8 +712,13 @@ onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('resize', onWindowResize)
-  unsubWorkspace = Events.On('workspace:changed', () => {
+  window.addEventListener('focus', onWindowFocus)
+  unsubWorkspace = Events.On('workspace:changed', (ev) => {
+    const reason = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
     void refreshWorkspaceData()
+    if (reason === 'fs') {
+      void lifecycle.reloadFromDisk()
+    }
   })
   unsubCloseRequested = Events.On('app:close-requested', async (ev) => {
     const id = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
@@ -705,6 +744,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKeydown)
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('resize', onWindowResize)
+  window.removeEventListener('focus', onWindowFocus)
   lifecycle.dispose()
   if (searchTimer) clearTimeout(searchTimer)
   if (statusNoticeTimer) clearTimeout(statusNoticeTimer)
@@ -980,6 +1020,46 @@ onBeforeUnmount(() => {
       <div v-if="statusError" class="error-banner">
         <span>{{ statusError }}</span>
         <button @click="statusError = ''">×</button>
+      </div>
+
+      <div v-if="externalConflict && activeNote" class="conflict-banner" role="alert">
+        <span>
+          {{
+            externalDeleted
+              ? 'This file was deleted or moved on disk.'
+              : 'This file changed on disk while you have unsaved edits.'
+          }}
+        </span>
+        <div class="conflict-actions">
+          <button
+            v-if="externalDeleted"
+            class="banner-btn primary"
+            @click="acceptExternalNoteDeletion"
+          >
+            Close Note
+          </button>
+          <button
+            v-else
+            class="banner-btn primary"
+            @click="reloadActiveNoteFromDisk"
+          >
+            Reload from Disk
+          </button>
+          <button
+            v-if="externalDeleted"
+            class="banner-btn"
+            @click="recreateDeletedNote"
+          >
+            Recreate File
+          </button>
+          <button
+            v-else
+            class="banner-btn"
+            @click="keepLocalNoteChanges"
+          >
+            Keep My Changes
+          </button>
+        </div>
       </div>
 
       <MarkdownEditor
@@ -1521,6 +1601,50 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+}
+
+.conflict-banner {
+  background: var(--accent-soft);
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  padding: 7px 14px;
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.conflict-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.banner-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg-elevated);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.banner-btn:hover {
+  background: var(--bg-hover);
+}
+
+.banner-btn.primary {
+  background: var(--accent);
+  color: #09090b;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.banner-btn.primary:hover {
+  filter: brightness(1.08);
 }
 
 .welcome {

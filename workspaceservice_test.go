@@ -757,3 +757,135 @@ func TestReindexRetriesAfterConcurrentMutation(t *testing.T) {
 		t.Fatalf("expected newly added workspace note to be indexed after retry, got %+v", hits)
 	}
 }
+
+func TestSaveFileCheckedDetectsExternalModification(t *testing.T) {
+	ws := t.TempDir()
+	notePath := filepath.Join(ws, "note.md")
+	if err := os.WriteFile(notePath, []byte("# Initial\nOriginal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	if _, err := svc.AddWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	doc, err := svc.ReadFile(notePath)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if doc.ContentHash == "" {
+		t.Fatal("expected ReadFile to populate ContentHash")
+	}
+
+	// Simulate another application writing to the file before autosave fires.
+	if err := os.WriteFile(notePath, []byte("# External\nChanged outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Checked save with stale hash must report conflict and leave external content untouched.
+	res, err := svc.SaveFileChecked(notePath, "# Local\nUnsaved", doc.ContentHash, false, false)
+	if err != nil {
+		t.Fatalf("SaveFileChecked failed: %v", err)
+	}
+	if res.Saved || !res.Conflict {
+		t.Fatalf("expected conflict without saving, got %+v", res)
+	}
+	raw, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "# External\nChanged outside" {
+		t.Fatalf("external file was unexpectedly overwritten: %q", string(raw))
+	}
+
+	// Forced save (Keep My Changes) must overwrite and return the updated ContentHash.
+	res2, err := svc.SaveFileChecked(notePath, "# Local\nUnsaved", doc.ContentHash, true, false)
+	if err != nil {
+		t.Fatalf("forced SaveFileChecked failed: %v", err)
+	}
+	if !res2.Saved || res2.Conflict || res2.ContentHash == "" || res2.ContentHash == doc.ContentHash {
+		t.Fatalf("expected forced save to succeed with new hash, got %+v", res2)
+	}
+	raw2, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw2) != "# Local\nUnsaved" {
+		t.Fatalf("expected forced save content on disk, got %q", string(raw2))
+	}
+}
+
+func TestSaveFileCheckedReportsConflictWhenFileDeletedExternally(t *testing.T) {
+	ws := t.TempDir()
+	notePath := filepath.Join(ws, "note.md")
+	if err := os.WriteFile(notePath, []byte("# Initial\nOriginal"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	if _, err := svc.AddWorkspace(ws); err != nil {
+		t.Fatal(err)
+	}
+
+	doc, err := svc.ReadFile(notePath)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+
+	// Simulate another app deleting or renaming the file externally.
+	if err := os.Remove(notePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Checked save must report conflict + missing and must NOT recreate the deleted file.
+	res, err := svc.SaveFileChecked(notePath, "# Local\nDraft", doc.ContentHash, false, false)
+	if err != nil {
+		t.Fatalf("SaveFileChecked failed: %v", err)
+	}
+	if res.Saved || !res.Conflict || !res.Missing {
+		t.Fatalf("expected conflict with Missing=true for missing expected file, got %+v", res)
+	}
+	if _, err := os.Stat(notePath); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted file to remain absent, stat err=%v", err)
+	}
+
+	// If another app restores a different file before Recreate File is clicked,
+	// createOnly save must refuse to overwrite and return a non-missing conflict.
+	if err := os.WriteFile(notePath, []byte("# Restored\nDifferent"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resExist, err := svc.SaveFileChecked(notePath, "# Local\nDraft", "", false, true)
+	if err != nil {
+		t.Fatalf("createOnly SaveFileChecked failed: %v", err)
+	}
+	if resExist.Saved || !resExist.Conflict || resExist.Missing {
+		t.Fatalf("expected non-missing conflict when recreating over existing file, got %+v", resExist)
+	}
+	rawRestored, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rawRestored) != "# Restored\nDifferent" {
+		t.Fatalf("restored file was unexpectedly overwritten: %q", string(rawRestored))
+	}
+
+	// When the path is actually absent, createOnly recreates the file atomically.
+	if err := os.Remove(notePath); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := svc.SaveFileChecked(notePath, "# Local\nDraft", "", false, true)
+	if err != nil {
+		t.Fatalf("createOnly SaveFileChecked failed: %v", err)
+	}
+	if !res2.Saved || res2.Conflict || res2.Missing {
+		t.Fatalf("expected createOnly save to recreate missing file, got %+v", res2)
+	}
+	raw, err := os.ReadFile(notePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(raw) != "# Local\nDraft" {
+		t.Fatalf("expected recreated content on disk, got %q", string(raw))
+	}
+}

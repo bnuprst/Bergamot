@@ -12,27 +12,62 @@ export interface NoteDoc {
   tags: string[] | null
   wordCount: number
   modTime: number
+  contentHash?: string
 }
 
 export type SaveState = 'saved' | 'dirty' | 'saving'
+
+export interface SaveFileOptions {
+  expectedHash?: string
+  force?: boolean
+  createOnly?: boolean
+}
+
+export interface SaveFileOutcome {
+  saved: boolean
+  conflict?: boolean
+  missing?: boolean
+  contentHash?: string
+  modTime?: number
+}
 
 export interface NoteLifecycleState {
   activeNote: NoteDoc | null
   editorContent: string
   saveState: SaveState
+  externalConflict: boolean
+  externalDeleted: boolean
 }
 
 export interface NoteLifecycleApi {
   readFile: (relPath: string) => Promise<NoteDoc>
-  saveFile: (relPath: string, content: string) => Promise<void>
+  saveFile: (
+    relPath: string,
+    content: string,
+    options?: SaveFileOptions
+  ) => Promise<SaveFileOutcome | void>
   renameFile: (oldRelPath: string, newName: string) => Promise<string>
   deleteFile: (relPath: string) => Promise<void>
   onAfterSave?: () => Promise<void>
   onAfterMutate?: () => Promise<void>
+  onExternalReload?: (note: NoteDoc) => void
   onStateChange?: (state: NoteLifecycleState) => void
   onError?: (message: string) => void
   onClearError?: () => void
   autosaveDelayMs?: number
+}
+
+export type ExternalReloadResult = 'reloaded' | 'conflict' | 'unchanged' | 'skipped'
+
+function isMissingFileError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase()
+  return (
+    msg.includes('no such file') ||
+    msg.includes('cannot find the file') ||
+    msg.includes('cannot find the path') ||
+    msg.includes('does not exist') ||
+    msg.includes('enoent')
+  )
 }
 
 export class NoteLifecycleController {
@@ -41,13 +76,22 @@ export class NoteLifecycleController {
 
   private activeNote: NoteDoc | null = null
   private editorContent = ''
+  private lastDiskContent = ''
+  private lastDiskHash = ''
   private saveState: SaveState = 'saved'
+  private externalConflict = false
+  private externalDeleted = false
 
   private docRevision = 0
   private savedRevision = 0
   private activeDocSession = 0
   private openRequestSeq = 0
+  private reloadRequestSeq = 0
+  private saveSeq = 0
+  private inFlightForcedReloadCount = 0
   private discardOnClose = false
+  private pendingExternalCheckAfterSave = false
+  private pendingExternalCheckAfterForcedReload = false
 
   private saveTimer: ReturnType<typeof setTimeout> | null = null
   private inFlightSave: Promise<boolean> | null = null
@@ -71,6 +115,8 @@ export class NoteLifecycleController {
       activeNote: this.activeNote,
       editorContent: this.editorContent,
       saveState: this.saveState,
+      externalConflict: this.externalConflict,
+      externalDeleted: this.externalDeleted,
     }
   }
 
@@ -122,6 +168,7 @@ export class NoteLifecycleController {
     return (
       Boolean(this.activeNote) &&
       (this.docRevision !== this.savedRevision ||
+        this.externalConflict ||
         this.inFlightSave !== null ||
         this.inFlightRename !== null)
     )
@@ -130,12 +177,19 @@ export class NoteLifecycleController {
   clearActiveNote() {
     this.clearSaveTimer()
     this.openRequestSeq++
+    this.reloadRequestSeq++
     this.activeDocSession++
     this.activeNote = null
     this.editorContent = ''
+    this.lastDiskContent = ''
+    this.lastDiskHash = ''
     this.docRevision = 0
     this.savedRevision = 0
     this.saveState = 'saved'
+    this.externalConflict = false
+    this.externalDeleted = false
+    this.pendingExternalCheckAfterSave = false
+    this.pendingExternalCheckAfterForcedReload = false
     this.emitState()
   }
 
@@ -196,11 +250,16 @@ export class NoteLifecycleController {
           return
         }
         this.activeDocSession++
+        this.reloadRequestSeq++
         this.activeNote = doc
         this.editorContent = doc.content
+        this.lastDiskContent = doc.content
+        this.lastDiskHash = doc.contentHash ?? ''
         this.docRevision = 0
         this.savedRevision = 0
         this.saveState = 'saved'
+        this.externalConflict = false
+        this.pendingExternalCheckAfterSave = false
         this.emitState()
       } catch (err) {
         if (isStale()) return
@@ -211,10 +270,20 @@ export class NoteLifecycleController {
     }
   }
 
-  private async runSerializedSave(): Promise<boolean> {
-    while (this.activeNote && this.docRevision !== this.savedRevision) {
+  private async runSerializedSave(
+    forceOverwrite: boolean,
+    createOnly: boolean
+  ): Promise<boolean> {
+    let allowForceOverwrite = forceOverwrite
+    let useCreateOnly = createOnly
+    while (
+      this.activeNote &&
+      (this.docRevision !== this.savedRevision ||
+        ((allowForceOverwrite || useCreateOnly) && this.externalConflict))
+    ) {
       if (this.discardOnClose) return true
       if (this.isDeleting(this.activeNote.path)) return true
+      if (this.externalConflict && !allowForceOverwrite && !useCreateOnly) return false
       if (this.inFlightRename) {
         await this.inFlightRename
         continue
@@ -222,10 +291,22 @@ export class NoteLifecycleController {
       const targetPath = this.activeNote.path
       const targetRev = this.docRevision
       const content = this.editorContent
+      const useForce = allowForceOverwrite
+      const createExclusive = useCreateOnly
+      const expectedHash =
+        useForce || createExclusive ? undefined : this.lastDiskHash || undefined
+      // Invalidate any in-flight reloadFromDisk read that started before this save.
+      this.saveSeq++
+      this.reloadRequestSeq++
       this.saveState = 'saving'
       this.emitState()
+      let outcome: SaveFileOutcome | void
       try {
-        await this.api.saveFile(targetPath, content)
+        outcome = await this.api.saveFile(targetPath, content, {
+          expectedHash,
+          force: useForce,
+          createOnly: createExclusive,
+        })
       } catch (err) {
         if (
           this.activeNote &&
@@ -239,11 +320,49 @@ export class NoteLifecycleController {
         return false
       }
 
+      if (outcome && outcome.conflict) {
+        if (
+          this.activeNote &&
+          samePath(this.activeNote.path, targetPath) &&
+          !this.isDeleting(targetPath)
+        ) {
+          this.clearSaveTimer()
+          this.externalConflict = true
+          this.externalDeleted = outcome.missing === true
+          this.saveState = 'dirty'
+          this.emitState()
+        }
+        return false
+      }
+
+      if (outcome && outcome.saved === false) {
+        if (
+          this.activeNote &&
+          samePath(this.activeNote.path, targetPath) &&
+          !this.isDeleting(targetPath)
+        ) {
+          this.saveState = this.docRevision === this.savedRevision ? 'saved' : 'dirty'
+          this.emitState()
+        }
+        return false
+      }
+
+      // Consume any explicit conflict override after the first successful write so
+      // edits typed while this write was in flight are validated against its returned hash.
+      allowForceOverwrite = false
+      useCreateOnly = false
+
       if (
         this.activeNote &&
         samePath(this.activeNote.path, targetPath) &&
         !this.isDeleting(targetPath)
       ) {
+        this.saveSeq++
+        this.reloadRequestSeq++
+        this.lastDiskContent = content
+        this.lastDiskHash = outcome?.contentHash ?? ''
+        this.externalConflict = false
+        this.externalDeleted = false
         if (targetRev > this.savedRevision) {
           this.savedRevision = targetRev
         }
@@ -262,9 +381,16 @@ export class NoteLifecycleController {
     return true
   }
 
-  async flushSave(): Promise<boolean> {
+  async flushSave(options?: {
+    forceOverwrite?: boolean
+    createOnly?: boolean
+  }): Promise<boolean> {
+    const forceOverwrite = options?.forceOverwrite === true
+    const createOnly = options?.createOnly === true
+    const allowConflictResolution = forceOverwrite || createOnly
     this.clearSaveTimer()
     if (this.discardOnClose) return true
+    if (this.externalConflict && !allowConflictResolution) return false
     if (this.inFlightDelete) {
       await this.inFlightDelete
     }
@@ -272,26 +398,225 @@ export class NoteLifecycleController {
       await this.inFlightRename
     }
     if (!this.activeNote || this.isDeleting(this.activeNote.path)) return true
+    if (this.externalConflict && !allowConflictResolution) return false
     if (this.inFlightSave) {
       const prevOk = await this.inFlightSave
-      if (!prevOk) return false
+      if (!prevOk && !allowConflictResolution) return false
+      if (this.externalConflict && !allowConflictResolution) return false
       if (
         !this.activeNote ||
         this.isDeleting(this.activeNote.path) ||
-        this.docRevision === this.savedRevision
+        (this.docRevision === this.savedRevision && !this.externalConflict)
       ) {
         return true
       }
     }
-    const run = this.runSerializedSave()
+    const run = this.runSerializedSave(forceOverwrite, createOnly)
     this.inFlightSave = run
     try {
       return await run
     } finally {
       if (this.inFlightSave === run) {
         this.inFlightSave = null
+        if (this.pendingExternalCheckAfterSave) {
+          this.pendingExternalCheckAfterSave = false
+          void this.reloadFromDisk()
+        }
       }
     }
+  }
+
+  private noteMetadataChanged(prev: NoteDoc, next: NoteDoc): boolean {
+    if (
+      prev.title !== next.title ||
+      prev.modTime !== next.modTime ||
+      prev.wordCount !== next.wordCount ||
+      prev.name !== next.name
+    ) {
+      return true
+    }
+    const prevTags = prev.tags ?? []
+    const nextTags = next.tags ?? []
+    if (prevTags.length !== nextTags.length) return true
+    for (let i = 0; i < prevTags.length; i++) {
+      if (prevTags[i] !== nextTags[i]) return true
+    }
+    return false
+  }
+
+  async reloadFromDisk(options?: { force?: boolean }): Promise<ExternalReloadResult> {
+    const force = options?.force === true
+    if (!force && this.inFlightForcedReloadCount > 0) {
+      this.pendingExternalCheckAfterForcedReload = true
+      return 'skipped'
+    }
+    const note = this.activeNote
+    if (!note) return 'skipped'
+    const targetPath = note.path
+    if (
+      this.isDeleting(targetPath) ||
+      this.isRenaming(targetPath) ||
+      this.isPathClosing(targetPath)
+    ) {
+      return 'skipped'
+    }
+
+    if (force) {
+      this.inFlightForcedReloadCount++
+    }
+    try {
+      if (force && this.inFlightSave !== null) {
+        await this.inFlightSave.catch(() => false)
+      }
+
+      if (
+        !force &&
+        (this.inFlightSave !== null ||
+          this.inFlightRename !== null ||
+          this.inFlightDelete !== null ||
+          this.inFlightClose !== null)
+      ) {
+        if (this.inFlightSave !== null) {
+          this.pendingExternalCheckAfterSave = true
+        }
+        return 'skipped'
+      }
+
+      const reqId = ++this.reloadRequestSeq
+      const session = this.activeDocSession
+      const startSaveSeq = this.saveSeq
+      const pathVer = this.getPathVersion(targetPath)
+      const isStale = () =>
+        reqId !== this.reloadRequestSeq ||
+        session !== this.activeDocSession ||
+        startSaveSeq !== this.saveSeq ||
+        !this.activeNote ||
+        !samePath(this.activeNote.path, targetPath) ||
+        this.isDeleting(targetPath) ||
+        this.isRenaming(targetPath) ||
+        this.isPathClosing(targetPath) ||
+        this.getPathVersion(targetPath) !== pathVer
+
+      let doc: NoteDoc
+      try {
+        doc = await this.api.readFile(targetPath)
+      } catch (err) {
+        if (isStale()) return 'skipped'
+        if (isMissingFileError(err)) {
+          this.clearSaveTimer()
+          const changed = !this.externalConflict || !this.externalDeleted
+          this.externalConflict = true
+          this.externalDeleted = true
+          if (changed) {
+            this.emitState()
+          }
+          return 'conflict'
+        }
+        if (force) {
+          this.api.onError?.(`Failed to reload ${targetPath}: ${err}`)
+        }
+        return 'skipped'
+      }
+
+      if (isStale()) return 'skipped'
+      if (!force && this.inFlightSave !== null) {
+        this.pendingExternalCheckAfterSave = true
+        return 'skipped'
+      }
+
+      const currentNote = this.activeNote!
+      const isDirty = this.docRevision !== this.savedRevision
+
+      if (doc.content === this.editorContent) {
+        this.lastDiskContent = doc.content
+        this.lastDiskHash = doc.contentHash ?? this.lastDiskHash
+        const wasConflict = this.externalConflict || this.externalDeleted
+        this.externalConflict = false
+        this.externalDeleted = false
+        if (isDirty) {
+          this.clearSaveTimer()
+          this.savedRevision = this.docRevision
+          this.saveState = 'saved'
+        }
+        this.activeNote = doc
+        if (wasConflict || isDirty || this.noteMetadataChanged(currentNote, doc)) {
+          this.emitState()
+        }
+        return 'unchanged'
+      }
+
+      if (!force && isDirty) {
+        const diskMatchesLastKnown =
+          doc.contentHash && this.lastDiskHash
+            ? doc.contentHash === this.lastDiskHash
+            : doc.content === this.lastDiskContent
+        if (diskMatchesLastKnown) {
+          if (this.externalConflict || this.externalDeleted) {
+            this.externalConflict = false
+            this.externalDeleted = false
+            this.emitState()
+            if (
+              !this.discardOnClose &&
+              this.activeNote &&
+              !this.isDeleting(this.activeNote.path) &&
+              !this.isRenaming(this.activeNote.path)
+            ) {
+              this.clearSaveTimer()
+              this.saveTimer = setTimeout(() => {
+                this.saveTimer = null
+                void this.flushSave()
+              }, this.autosaveDelayMs)
+            }
+          }
+          return 'unchanged'
+        }
+        this.clearSaveTimer()
+        if (!this.externalConflict || this.externalDeleted) {
+          this.externalConflict = true
+          this.externalDeleted = false
+          this.emitState()
+        }
+        return 'conflict'
+      }
+
+      this.clearSaveTimer()
+      this.activeNote = doc
+      this.editorContent = doc.content
+      this.lastDiskContent = doc.content
+      this.lastDiskHash = doc.contentHash ?? ''
+      this.docRevision = 0
+      this.savedRevision = 0
+      this.saveState = 'saved'
+      this.externalConflict = false
+      this.externalDeleted = false
+      this.emitState()
+      this.api.onExternalReload?.(doc)
+      return 'reloaded'
+    } finally {
+      if (force) {
+        this.inFlightForcedReloadCount--
+        if (this.inFlightForcedReloadCount === 0 && this.pendingExternalCheckAfterForcedReload) {
+          this.pendingExternalCheckAfterForcedReload = false
+          void this.reloadFromDisk()
+        }
+      }
+    }
+  }
+
+  async keepLocalChanges(): Promise<boolean> {
+    if (!this.activeNote) return false
+    return this.flushSave({ forceOverwrite: true })
+  }
+
+  async recreateDeletedFile(): Promise<boolean> {
+    if (!this.activeNote) return false
+    return this.flushSave({ createOnly: true })
+  }
+
+  async acceptExternalDeletion(): Promise<void> {
+    if (!this.activeNote) return
+    this.clearActiveNote()
+    await this.api.onAfterMutate?.()
   }
 
   onEditorChange(next: string) {
@@ -300,9 +625,10 @@ export class NoteLifecycleController {
     this.saveState = 'dirty'
     this.emitState()
     this.clearSaveTimer()
-    // Continue tracking edits while deletion/rename is pending, but suppress disk writes until it settles.
+    // Continue tracking edits while deletion/rename/conflict is pending, but suppress disk writes until it settles.
     if (
       this.discardOnClose ||
+      this.externalConflict ||
       (this.activeNote &&
         (this.isDeleting(this.activeNote.path) ||
           this.isRenaming(this.activeNote.path)))
@@ -423,11 +749,16 @@ export class NoteLifecycleController {
         this.bumpPathVersion(relPath)
         if (this.activeNote && samePath(this.activeNote.path, relPath)) {
           this.activeDocSession++
+          this.reloadRequestSeq++
           this.activeNote = null
           this.editorContent = ''
+          this.lastDiskContent = ''
+          this.lastDiskHash = ''
           this.docRevision = 0
           this.savedRevision = 0
           this.saveState = 'saved'
+          this.externalConflict = false
+          this.pendingExternalCheckAfterSave = false
           this.emitState()
         }
       } catch (err) {
@@ -507,12 +838,19 @@ export class NoteLifecycleController {
           detachedContent = this.editorContent
           this.bumpPathVersion(this.activeNote.path)
           this.openRequestSeq++
+          this.reloadRequestSeq++
           this.activeDocSession++
           this.activeNote = null
           this.editorContent = ''
+          this.lastDiskContent = ''
+          this.lastDiskHash = ''
           this.docRevision = 0
           this.savedRevision = 0
           this.saveState = 'saved'
+          this.externalConflict = false
+          this.externalDeleted = false
+          this.pendingExternalCheckAfterSave = false
+          this.pendingExternalCheckAfterForcedReload = false
           this.emitState()
         }
 
@@ -524,9 +862,13 @@ export class NoteLifecycleController {
           this.activeDocSession++
           this.activeNote = detachedNote
           this.editorContent = detachedContent
+          this.lastDiskContent = detachedContent
+          this.lastDiskHash = detachedNote.contentHash ?? ''
           this.docRevision = 0
           this.savedRevision = 0
           this.saveState = 'saved'
+          this.externalConflict = false
+          this.externalDeleted = false
           this.emitState()
         }
       } finally {

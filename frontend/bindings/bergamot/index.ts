@@ -12,6 +12,7 @@ export type {
     ExportResult,
     FileNode,
     NoteDocument,
+    SaveFileResult,
     SearchResult,
     TagCount,
     WorkspaceRoot

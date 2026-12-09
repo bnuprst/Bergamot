@@ -6,6 +6,7 @@ import { basicSetup } from 'codemirror'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { languages } from '@codemirror/language-data'
 import { oneDark } from '@codemirror/theme-one-dark'
+import { computeMinimalChange, externalSyncAnnotation } from '../editor/externalSync'
 import { livePreviewExtension } from '../editor/livePreview'
 
 const props = defineProps<{
@@ -100,7 +101,10 @@ function createEditor(doc: string) {
         },
       ]),
       EditorView.updateListener.of((update) => {
-        if (update.docChanged) {
+        if (
+          update.docChanged &&
+          !update.transactions.every((tr) => tr.annotation(externalSyncAnnotation))
+        ) {
           suppressExternal = true
           emit('update:modelValue', update.state.doc.toString())
           suppressExternal = false
@@ -136,9 +140,12 @@ watch(
   (next) => {
     if (suppressExternal || !view) return
     const current = view.state.doc.toString()
-    if (next !== current) {
+    const normalizedNext = view.state.toText(next).toString()
+    const change = computeMinimalChange(current, normalizedNext)
+    if (change) {
       view.dispatch({
-        changes: { from: 0, to: current.length, insert: next },
+        changes: change,
+        annotations: externalSyncAnnotation.of(true),
       })
     }
   }

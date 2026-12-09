@@ -154,6 +154,15 @@ export function SaveFile(targetPath: string, content: string): $CancellablePromi
 }
 
 /**
+ * SaveFileChecked writes updated content to a file, optionally verifying that the
+ * on-disk content still matches expectedHash before overwriting, or using an atomic
+ * create-only write (O_CREATE|O_EXCL) when recreating a deleted file.
+ */
+export function SaveFileChecked(targetPath: string, content: string, expectedHash: string, force: boolean, createOnly: boolean): $CancellablePromise<$models.SaveFileResult> {
+    return $Call.ByID(1021088780, targetPath, content, expectedHash, force, createOnly);
+}
+
+/**
  * Search filters notes across all open workspaces and standalone files by optional full-text query and/or optional #tag.
  */
 export function Search(query: string, tag: string): $CancellablePromise<$models.SearchResult[] | null> {
