@@ -11,6 +11,8 @@ import type {
 } from '../bindings/bergamot/models'
 import FileTreeItem from './components/FileTreeItem.vue'
 import MarkdownEditor from './components/MarkdownEditor.vue'
+import ExportDialog from './components/ExportDialog.vue'
+import type { ExportDestination, ExportFormat } from './exportOptions'
 import { NoteLifecycleController, type SaveState } from './noteLifecycle'
 import { isPathInsideWorkspace, relativeFromWorkspace, samePath } from './pathUtils'
 import {
@@ -38,6 +40,12 @@ const activeNote = ref<NoteDocument | null>(null)
 const editorContent = ref('')
 const saveState = ref<SaveState>('saved')
 const statusError = ref('')
+const statusNotice = ref('')
+const exportDialogOpen = ref(false)
+const exportTarget = ref<{ path: string; name: string; content: string } | null>(null)
+const isExporting = ref(false)
+const exportError = ref('')
+let statusNoticeTimer: ReturnType<typeof setTimeout> | null = null
 
 interface ModalConfig {
   mode: 'prompt' | 'confirm'
@@ -534,8 +542,100 @@ function clearFilters() {
   activeTag.value = ''
 }
 
+function showStatusNotice(message: string) {
+  statusNotice.value = message
+  if (statusNoticeTimer) clearTimeout(statusNoticeTimer)
+  statusNoticeTimer = setTimeout(() => {
+    statusNotice.value = ''
+    statusNoticeTimer = null
+  }, 4500)
+}
+
+function openExportDialog() {
+  const note = activeNote.value
+  if (!note || isExporting.value) return
+  exportError.value = ''
+  exportTarget.value = {
+    path: note.path,
+    name: note.name,
+    content: editorContent.value,
+  }
+  exportDialogOpen.value = true
+}
+
+function closeExportDialog() {
+  if (isExporting.value) return
+  exportError.value = ''
+  exportDialogOpen.value = false
+  exportTarget.value = null
+}
+
+async function handleExport(payload: {
+  format: ExportFormat
+  destination: ExportDestination
+  openAfter: boolean
+}) {
+  const target = exportTarget.value
+  if (!target || isExporting.value) return
+  exportError.value = ''
+  isExporting.value = true
+  try {
+    const sourcePath = target.path
+    let snapshotContent = target.content
+    if (activeNote.value && samePath(activeNote.value.path, sourcePath)) {
+      snapshotContent = editorContent.value
+      if (lifecycle.hasPendingSave()) {
+        await flushSave()
+      }
+      if (activeNote.value && samePath(activeNote.value.path, sourcePath)) {
+        snapshotContent = editorContent.value
+      }
+    }
+
+    let res = await Workspace.ExportNote({
+      sourcePath,
+      content: snapshotContent,
+      hasContent: true,
+      format: payload.format,
+      destination: payload.destination,
+      openAfter: payload.openAfter,
+    })
+    while (res.needsOverwriteConfirm && res.confirmToken) {
+      const targetName = res.outputPath.split(/[\\/]/).pop() || res.outputPath
+      const confirmed = await openConfirm({
+        title: 'Replace Existing File?',
+        message: `"${targetName}" already exists. Do you want to replace it?`,
+        confirmLabel: 'Replace',
+        danger: true,
+      })
+      if (!confirmed) {
+        return
+      }
+      res = await Workspace.ExportNote({
+        sourcePath,
+        content: snapshotContent,
+        hasContent: true,
+        format: payload.format,
+        destination: payload.destination,
+        openAfter: payload.openAfter,
+        confirmToken: res.confirmToken,
+      })
+    }
+    if (!res.cancelled) {
+      exportDialogOpen.value = false
+      exportTarget.value = null
+      const outName = res.outputPath.split(/[\\/]/).pop() || res.outputPath
+      showStatusNotice(`Exported ${outName}`)
+    }
+  } catch (err) {
+    exportError.value = err instanceof Error ? err.message : String(err)
+  } finally {
+    isExporting.value = false
+  }
+}
+
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (modalState.value) return
+  if (modalState.value || exportDialogOpen.value) return
   const key = e.key.toLowerCase()
   if ((e.ctrlKey || e.metaKey) && (key === 'k' || key === 'p')) {
     e.preventDefault()
@@ -549,6 +649,10 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if ((e.ctrlKey || e.metaKey) && key === 'o') {
     e.preventDefault()
     void pickFiles()
+  }
+  if ((e.ctrlKey || e.metaKey) && key === 'e' && activeNote.value) {
+    e.preventDefault()
+    openExportDialog()
   }
 }
 
@@ -603,6 +707,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', onWindowResize)
   lifecycle.dispose()
   if (searchTimer) clearTimeout(searchTimer)
+  if (statusNoticeTimer) clearTimeout(statusNoticeTimer)
   unsubWorkspace?.()
   unsubCloseRequested?.()
   unsubDiscardClose?.()
@@ -846,6 +951,19 @@ onBeforeUnmount(() => {
             {{ saveState === 'saved' ? 'Saved' : saveState === 'saving' ? 'Saving…' : 'Unsaved' }}
           </span>
           <button
+            v-if="activeNote"
+            class="icon-btn"
+            title="Export note (Ctrl+E)"
+            aria-label="Export note"
+            @click="openExportDialog"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 2.5v7.5" />
+              <path d="M5 5.5 8 2.5l3 3" />
+              <path d="M3 10.5v2A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5v-2" />
+            </svg>
+          </button>
+          <button
             class="mode-btn"
             :class="{ active: wysiwyg }"
             title="Toggle WYSIWYG Live Preview / Raw Markdown"
@@ -891,7 +1009,8 @@ onBeforeUnmount(() => {
       </div>
 
       <footer class="statusbar">
-        <span class="status-path" :title="statusBarLeft">{{ statusBarLeft }}</span>
+        <span v-if="statusNotice" class="status-notice">{{ statusNotice }}</span>
+        <span v-else class="status-path" :title="statusBarLeft">{{ statusBarLeft }}</span>
         <span v-if="activeNote">{{ wordCount }} words · {{ charCount }} chars</span>
       </footer>
     </main>
@@ -930,6 +1049,16 @@ onBeforeUnmount(() => {
         </div>
       </form>
     </dialog>
+
+    <ExportDialog
+      :open="exportDialogOpen"
+      :note-name="exportTarget?.name ?? activeNote?.name ?? ''"
+      :exporting="isExporting"
+      :error="exportError"
+      @close="closeExportDialog"
+      @clear-error="exportError = ''"
+      @export="handleExport"
+    />
   </div>
 </template>
 
@@ -1487,6 +1616,15 @@ onBeforeUnmount(() => {
 }
 
 .status-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.status-notice {
+  color: var(--accent);
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

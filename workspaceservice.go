@@ -118,6 +118,8 @@ type WorkspaceService struct {
 	discarding            atomic.Bool
 	reindexRetryScheduled atomic.Bool
 	skipConfig            bool // Used in tests to avoid touching user config
+	pendingExportSeq      uint64
+	pendingExport         *pendingExportConfirmation
 }
 
 func NewWorkspaceService() *WorkspaceService {

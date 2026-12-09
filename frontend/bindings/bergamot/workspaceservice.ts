@@ -48,6 +48,13 @@ export function DeleteFile(targetPath: string): $CancellablePromise<void> {
 }
 
 /**
+ * ExportNote exports a Markdown note to DOCX, PDF, or LibreOffice ODT.
+ */
+export function ExportNote(req: $models.ExportRequest): $CancellablePromise<$models.ExportResult> {
+    return $Call.ByID(2749321322, req);
+}
+
+/**
  * GetInitialNote returns and clears any note path queued for opening on startup.
  */
 export function GetInitialNote(): $CancellablePromise<string> {

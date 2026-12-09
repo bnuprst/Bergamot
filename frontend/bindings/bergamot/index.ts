@@ -8,6 +8,8 @@ export {
 
 export type {
     CloseResponse,
+    ExportRequest,
+    ExportResult,
     FileNode,
     NoteDocument,
     SearchResult,

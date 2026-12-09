@@ -10,6 +10,47 @@ export interface CloseResponse {
 }
 
 /**
+ * ExportRequest configures a single-note export operation.
+ */
+export interface ExportRequest {
+    "sourcePath": string;
+    "content": string;
+
+    /**
+     * True when Content is explicitly provided (including empty "")
+     */
+    "hasContent": boolean;
+
+    /**
+     * "docx", "pdf", or "odt"
+     */
+    "format": string;
+
+    /**
+     * "dialog" (Save As) or "current" (same folder as note)
+     */
+    "destination": string;
+    "openAfter": boolean;
+
+    /**
+     * ConfirmToken, when set, authorizes replacing the exact pending Save As
+     * destination returned by a previous ExportResult with NeedsOverwriteConfirm.
+     */
+    "confirmToken"?: string;
+}
+
+/**
+ * ExportResult describes the outcome of ExportNote.
+ */
+export interface ExportResult {
+    "outputPath": string;
+    "cancelled"?: boolean;
+    "needsOverwriteConfirm"?: boolean;
+    "confirmToken"?: string;
+    "format": string;
+}
+
+/**
  * FileNode represents a folder or Markdown file in a workspace tree or standalone open file list.
  */
 export interface FileNode {
