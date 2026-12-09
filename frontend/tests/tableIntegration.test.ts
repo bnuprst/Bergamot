@@ -288,6 +288,17 @@ test('table block widget uses padding rather than vertical margin so CodeMirror 
   assert.match(wrapRule, /padding:\s*20px 0\b/)
 })
 
+test('table preview theme uses fixed layout and allows header wrapping for balanced column widths', () => {
+  const rulesText = JSON.stringify(tablePreviewTheme)
+  const tableMatch = rulesText.match(/\.cm-live-table\s*\{[^}]*\}/)
+  assert.ok(tableMatch, 'expected .cm-live-table rule in tablePreviewTheme')
+  assert.match(tableMatch[0], /table-layout:\s*fixed\b/)
+
+  const thMatch = rulesText.match(/\.cm-live-table th\s*\{[^}]*\}/)
+  assert.ok(thMatch, 'expected .cm-live-table th rule in tablePreviewTheme')
+  assert.doesNotMatch(thMatch[0], /white-space:\s*nowrap\b/)
+})
+
 test('entering Markdown block syntax in pipe-less table cells adds outer pipe and preserves table', () => {
   // 1. Typing `# title` keystroke-by-keystroke into the first header cell
   let headerState = EditorState.create({

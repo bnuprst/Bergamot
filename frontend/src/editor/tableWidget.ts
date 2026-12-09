@@ -1,6 +1,7 @@
 import { RangeSetBuilder, StateField, type EditorState } from '@codemirror/state'
 import { Decoration, type DecorationSet, EditorView, WidgetType } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
+import { computeTableColumnLayout } from './tableLayout.ts'
 import {
   buildCellAndAppendRowChanges,
   buildCellChange,
@@ -142,6 +143,7 @@ interface TableDomController {
     finish: (commit: boolean, nextTarget?: CellNavTarget) => void
   } | null
   positionControls: () => void
+  applyColumnLayout: () => void
   cleanup: () => void
 }
 
@@ -207,7 +209,33 @@ export class TableWidget extends WidgetType {
     const table = document.createElement('table')
     table.className = 'cm-live-table'
 
+    const colgroup = document.createElement('colgroup')
+    const colElements: HTMLTableColElement[] = []
+    for (let i = 0; i < initialParsed.colCount; i++) {
+      const col = document.createElement('col')
+      colgroup.appendChild(col)
+      colElements.push(col)
+    }
+    table.appendChild(colgroup)
+
     const cellElements: HTMLTableCellElement[][] = []
+
+    let lastMeasuredWidth = 0
+    const applyColumnLayout = () => {
+      const measuredWidth = scrollBox.clientWidth || wrap.clientWidth || 0
+      lastMeasuredWidth = measuredWidth
+      const layout = computeTableColumnLayout(
+        controller.parsed,
+        measuredWidth > 0 ? measuredWidth : undefined
+      )
+      table.style.minWidth = `${layout.minTableWidthPx}px`
+      layout.percentages.forEach((pct, idx) => {
+        const colEl = colElements[idx]
+        if (colEl) {
+          colEl.style.width = `${pct.toFixed(3)}%`
+        }
+      })
+    }
 
     const controller: TableDomController = {
       parsed: initialParsed,
@@ -215,9 +243,11 @@ export class TableWidget extends WidgetType {
       activeCol: 0,
       editing: null,
       positionControls: () => {},
+      applyColumnLayout,
       cleanup: () => {},
     }
     controllers.set(wrap, controller)
+    applyColumnLayout()
 
     const getCell = (rowIdx: number, colIdx: number): ParsedCell | undefined => {
       const row = rowIdx === 0 ? controller.parsed.headers : controller.parsed.rows[rowIdx - 1]
@@ -339,6 +369,8 @@ export class TableWidget extends WidgetType {
         }
 
         renderCellContent(el, getCell(rowIdx, colIdx)?.text ?? finalText)
+        controller.applyColumnLayout()
+        controller.positionControls()
         if (nextTarget) {
           enterCellEdit(nextTarget.row, nextTarget.col)
         }
@@ -779,8 +811,13 @@ export class TableWidget extends WidgetType {
     let resizeObserver: ResizeObserver | null = null
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
+        const nextWidth = scrollBox.clientWidth || wrap.clientWidth || 0
+        if (nextWidth > 0 && nextWidth !== lastMeasuredWidth) {
+          applyColumnLayout()
+        }
         positionControls()
       })
+      resizeObserver.observe(scrollBox)
       resizeObserver.observe(table)
     }
 
@@ -796,10 +833,12 @@ export class TableWidget extends WidgetType {
       const target = pendingCellFocus
       pendingCellFocus = null
       requestAnimationFrame(() => {
+        applyColumnLayout()
         enterCellEdit(target.row, target.col)
       })
     } else if (typeof requestAnimationFrame !== 'undefined') {
       requestAnimationFrame(() => {
+        applyColumnLayout()
         positionControls()
       })
     }
@@ -861,6 +900,7 @@ export const tablePreviewTheme = EditorView.baseTheme({
   },
   '.cm-live-table': {
     width: '100%',
+    tableLayout: 'fixed',
     borderCollapse: 'collapse',
     fontSize: '0.92em',
     lineHeight: '1.55',
@@ -875,14 +915,13 @@ export const tablePreviewTheme = EditorView.baseTheme({
     color: 'var(--text)',
     backgroundColor: 'var(--bg-elevated)',
     padding: '8px 12px',
-    minWidth: '96px',
     borderBottom: '1px solid var(--border)',
     borderRight: '1px solid var(--border)',
-    whiteSpace: 'nowrap',
+    verticalAlign: 'top',
+    whiteSpace: 'normal',
   },
   '.cm-live-table td': {
     padding: '8px 12px',
-    minWidth: '96px',
     borderBottom: '1px solid var(--border)',
     borderRight: '1px solid var(--border)',
     verticalAlign: 'top',

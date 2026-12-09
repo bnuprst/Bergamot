@@ -8,14 +8,16 @@ import {
   WidgetType,
 } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
-import { tablePreviewField, tablePreviewTheme } from './tableWidget'
+import { tablePreviewField, tablePreviewTheme } from './tableWidget.ts'
 
 class CheckboxWidget extends WidgetType {
-  constructor(
-    readonly checked: boolean,
-    readonly pos: number
-  ) {
+  readonly checked: boolean
+  readonly pos: number
+
+  constructor(checked: boolean, pos: number) {
     super()
+    this.checked = checked
+    this.pos = pos
   }
 
   eq(other: CheckboxWidget) {
@@ -68,6 +70,26 @@ class BulletWidget extends WidgetType {
   }
 }
 
+export class CodeLangWidget extends WidgetType {
+  readonly language: string
+
+  constructor(language: string) {
+    super()
+    this.language = language
+  }
+
+  eq(other: CodeLangWidget) {
+    return other.language === this.language
+  }
+
+  toDOM() {
+    const span = document.createElement('span')
+    span.className = 'cm-live-code-lang'
+    span.textContent = this.language
+    return span
+  }
+}
+
 function selectionTouches(state: EditorState, from: number, to: number): boolean {
   for (const range of state.selection.ranges) {
     if (range.from <= to && range.to >= from) {
@@ -97,6 +119,11 @@ const tagDeco = Decoration.mark({ class: 'cm-live-tag' })
 const quoteLineDeco = Decoration.line({ class: 'cm-live-blockquote' })
 const codeBlockLineDeco = Decoration.line({ class: 'cm-live-codeblock' })
 const codeFenceLineDeco = Decoration.line({ class: 'cm-live-codefence' })
+const codeFenceTopLineDeco = Decoration.line({ class: 'cm-live-codefence-top' })
+const codeFenceBottomLineDeco = Decoration.line({ class: 'cm-live-codefence-bottom' })
+const codeFenceHeaderLineDeco = Decoration.line({ class: 'cm-live-codefence-header' })
+const codeFenceHiddenTopLineDeco = Decoration.line({ class: 'cm-live-codefence-hidden-top' })
+const codeFenceHiddenBottomLineDeco = Decoration.line({ class: 'cm-live-codefence-hidden-bottom' })
 const headingLineDecos: Record<number, Decoration> = {
   1: Decoration.line({ class: 'cm-live-h1' }),
   2: Decoration.line({ class: 'cm-live-h2' }),
@@ -108,11 +135,14 @@ const headingLineDecos: Record<number, Decoration> = {
 
 const inlineTagRe = /(?:^|[\s(])(#[A-Za-z][A-Za-z0-9_/-]{0,48})/g
 
-function buildDecorations(view: EditorView): DecorationSet {
-  const { state } = view
+export function buildLivePreviewDecorations(
+  state: EditorState,
+  ranges: readonly { from: number; to: number }[]
+): DecorationSet {
   const decos: PendingDeco[] = []
   const fencedRanges: Array<{ from: number; to: number }> = []
   const decoratedLines = new Set<string>()
+  const seenFencedBlocks = new Set<number>()
 
   const addLineDeco = (lineFrom: number, key: string, deco: Decoration) => {
     const id = `${lineFrom}:${key}`
@@ -121,7 +151,7 @@ function buildDecorations(view: EditorView): DecorationSet {
     decos.push({ from: lineFrom, to: lineFrom, deco })
   }
 
-  for (const { from, to } of view.visibleRanges) {
+  for (const { from, to } of ranges) {
     syntaxTree(state).iterate({
       from,
       to,
@@ -293,16 +323,63 @@ function buildDecorations(view: EditorView): DecorationSet {
 
         // Fenced code blocks
         if (name === 'FencedCode') {
+          if (seenFencedBlocks.has(node.from)) return
+          seenFencedBlocks.add(node.from)
           fencedRanges.push({ from: node.from, to: node.to })
-          let linePos = state.doc.lineAt(node.from).from
-          const firstLineFrom = linePos
-          const lastLineFrom = state.doc.lineAt(node.to).from
+
+          const firstLine = state.doc.lineAt(node.from)
+          const lastLine = state.doc.lineAt(node.to)
+          const codeMarks = node.node.getChildren('CodeMark')
+          const openMark = codeMarks[0]
+          const closeMark =
+            codeMarks.length >= 2 &&
+            codeMarks[codeMarks.length - 1].from >= lastLine.from &&
+            lastLine.from !== firstLine.from
+              ? codeMarks[codeMarks.length - 1]
+              : null
+          const codeInfo = node.node.getChild('CodeInfo')
+          const language = codeInfo
+            ? state.doc.sliceString(codeInfo.from, codeInfo.to).trim()
+            : ''
+
+          let linePos = firstLine.from
           while (linePos <= node.to) {
             const line = state.doc.lineAt(linePos)
             addLineDeco(line.from, 'codeblock', codeBlockLineDeco)
-            if (line.from === firstLineFrom || line.from === lastLineFrom) {
-              addLineDeco(line.from, 'codefence', codeFenceLineDeco)
+
+            if (line.from === firstLine.from && openMark) {
+              if (lineHasSelection(state, line.from)) {
+                addLineDeco(line.from, 'codefence', codeFenceLineDeco)
+                addLineDeco(line.from, 'codefence-top', codeFenceTopLineDeco)
+              } else if (language) {
+                addLineDeco(line.from, 'codefence-header', codeFenceHeaderLineDeco)
+                decos.push({
+                  from: openMark.from,
+                  to: line.to,
+                  deco: Decoration.replace({ widget: new CodeLangWidget(language) }),
+                })
+              } else {
+                addLineDeco(line.from, 'codefence-hidden-top', codeFenceHiddenTopLineDeco)
+                decos.push({
+                  from: openMark.from,
+                  to: line.to,
+                  deco: hideDeco,
+                })
+              }
+            } else if (closeMark && line.from === lastLine.from) {
+              if (lineHasSelection(state, line.from)) {
+                addLineDeco(line.from, 'codefence', codeFenceLineDeco)
+                addLineDeco(line.from, 'codefence-bottom', codeFenceBottomLineDeco)
+              } else {
+                addLineDeco(line.from, 'codefence-hidden-bottom', codeFenceHiddenBottomLineDeco)
+                decos.push({
+                  from: closeMark.from,
+                  to: line.to,
+                  deco: hideDeco,
+                })
+              }
             }
+
             if (line.to >= state.doc.length) break
             linePos = line.to + 1
           }
@@ -335,6 +412,10 @@ function buildDecorations(view: EditorView): DecorationSet {
   return builder.finish()
 }
 
+function buildDecorations(view: EditorView): DecorationSet {
+  return buildLivePreviewDecorations(view.state, view.visibleRanges)
+}
+
 const livePreviewPlugin = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet
@@ -359,7 +440,7 @@ const livePreviewPlugin = ViewPlugin.fromClass(
   }
 )
 
-const livePreviewTheme = EditorView.baseTheme({
+export const livePreviewTheme = EditorView.baseTheme({
   '.cm-live-h1': {
     fontSize: '1.95em',
     fontWeight: '700',
@@ -406,7 +487,8 @@ const livePreviewTheme = EditorView.baseTheme({
   '.cm-live-inline-code': {
     fontFamily: 'var(--font-mono)',
     fontSize: '0.88em',
-    backgroundColor: 'var(--bg-elevated)',
+    // Semi-transparent so CodeMirror's .cm-selectionLayer behind .cm-content remains visible
+    backgroundColor: 'color-mix(in srgb, var(--text) 7%, transparent)',
     border: '1px solid var(--border)',
     borderRadius: '4px',
     padding: '1px 5px',
@@ -447,13 +529,50 @@ const livePreviewTheme = EditorView.baseTheme({
   '.cm-live-codeblock': {
     fontFamily: 'var(--font-mono)',
     fontSize: '0.9em',
-    backgroundColor: 'var(--bg-elevated)',
+    // Semi-transparent so CodeMirror's .cm-selectionLayer behind .cm-content remains visible
+    backgroundColor: 'color-mix(in srgb, var(--text) 5%, transparent)',
     paddingLeft: '14px !important',
     paddingRight: '14px !important',
   },
   '.cm-live-codefence': {
     color: 'var(--text-faint)',
     fontSize: '0.82em',
+  },
+  '.cm-live-codefence-top': {
+    borderTopLeftRadius: '6px',
+    borderTopRightRadius: '6px',
+  },
+  '.cm-live-codefence-bottom': {
+    borderBottomLeftRadius: '6px',
+    borderBottomRightRadius: '6px',
+  },
+  '.cm-live-codefence-header': {
+    borderTopLeftRadius: '6px',
+    borderTopRightRadius: '6px',
+    borderBottom: '1px solid var(--border)',
+    paddingTop: '4px !important',
+    paddingBottom: '4px !important',
+    lineHeight: '1.4',
+  },
+  '.cm-live-code-lang': {
+    fontFamily: 'var(--font-mono)',
+    fontSize: '0.78em',
+    fontWeight: '600',
+    color: 'var(--text-muted)',
+    letterSpacing: '0.02em',
+    userSelect: 'none',
+  },
+  '.cm-live-codefence-hidden-top': {
+    borderTopLeftRadius: '6px',
+    borderTopRightRadius: '6px',
+    fontSize: '0',
+    lineHeight: '8px',
+  },
+  '.cm-live-codefence-hidden-bottom': {
+    borderBottomLeftRadius: '6px',
+    borderBottomRightRadius: '6px',
+    fontSize: '0',
+    lineHeight: '8px',
   },
   '.cm-live-tag': {
     color: 'var(--accent)',
