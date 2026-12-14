@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Compartment, EditorState } from '@codemirror/state'
+import { Compartment, EditorState, type StateEffect } from '@codemirror/state'
 import { EditorView, keymap } from '@codemirror/view'
 import { basicSetup } from 'codemirror'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
@@ -12,19 +12,33 @@ import { livePreviewExtension } from '../editor/livePreview'
 const props = defineProps<{
   modelValue: string
   docKey: string
+  openDocKeys?: string[]
   theme: 'dark' | 'light'
   wysiwyg: boolean
+  readOnly?: boolean
 }>()
 
 const emit = defineEmits<{
-  (e: 'update:modelValue', value: string): void
+  (e: 'update:modelValue', value: string, docKey: string): void
   (e: 'save'): void
 }>()
 
+interface CachedEditorDoc {
+  state: EditorState
+  scrollTop: number
+  scrollLeft: number
+  theme: 'dark' | 'light'
+  wysiwyg: boolean
+  readOnly: boolean
+}
+
 const hostRef = ref<HTMLElement | null>(null)
 let view: EditorView | null = null
+let activeKey = ''
+const cachedDocs = new Map<string, CachedEditorDoc>()
 const themeCompartment = new Compartment()
 const modeCompartment = new Compartment()
+const readOnlyCompartment = new Compartment()
 let suppressExternal = false
 
 const baseTheme = EditorView.theme({
@@ -75,14 +89,12 @@ function modeExtension(wysiwyg: boolean) {
   return wysiwyg ? [livePreviewExtension(), hideGutterTheme] : []
 }
 
-function createEditor(doc: string) {
-  if (!hostRef.value) return
-  if (view) {
-    view.destroy()
-    view = null
-  }
+function readOnlyExtension(readOnly: boolean) {
+  return [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]
+}
 
-  const state = EditorState.create({
+function createEditorState(doc: string): EditorState {
+  return EditorState.create({
     doc,
     extensions: [
       basicSetup,
@@ -91,6 +103,7 @@ function createEditor(doc: string) {
       baseTheme,
       themeCompartment.of(themeExtension(props.theme)),
       modeCompartment.of(modeExtension(props.wysiwyg)),
+      readOnlyCompartment.of(readOnlyExtension(props.readOnly === true)),
       keymap.of([
         {
           key: 'Mod-s',
@@ -106,48 +119,135 @@ function createEditor(doc: string) {
           !update.transactions.every((tr) => tr.annotation(externalSyncAnnotation))
         ) {
           suppressExternal = true
-          emit('update:modelValue', update.state.doc.toString())
+          emit('update:modelValue', update.state.doc.toString(), activeKey)
           suppressExternal = false
         }
       }),
     ],
   })
+}
 
-  view = new EditorView({
-    state,
-    parent: hostRef.value,
+function saveCurrentDocToCache() {
+  if (!view || !activeKey) return
+  cachedDocs.set(activeKey, {
+    state: view.state,
+    scrollTop: view.scrollDOM.scrollTop,
+    scrollLeft: view.scrollDOM.scrollLeft,
+    theme: props.theme,
+    wysiwyg: props.wysiwyg,
+    readOnly: props.readOnly === true,
   })
 }
 
+function syncViewDoc(targetContent: string) {
+  if (!view) return
+  const current = view.state.doc.toString()
+  const normalizedNext = view.state.toText(targetContent).toString()
+  const change = computeMinimalChange(current, normalizedNext)
+  if (change) {
+    view.dispatch({
+      changes: change,
+      annotations: externalSyncAnnotation.of(true),
+    })
+  }
+}
+
+function restoreScroll(scrollTop: number, scrollLeft: number) {
+  if (!view) return
+  const targetView = view
+  targetView.scrollDOM.scrollTop = scrollTop
+  targetView.scrollDOM.scrollLeft = scrollLeft
+  requestAnimationFrame(() => {
+    if (view !== targetView) return
+    targetView.scrollDOM.scrollTop = scrollTop
+    targetView.scrollDOM.scrollLeft = scrollLeft
+  })
+}
+
+function switchDocument(nextKey: string, nextContent: string) {
+  if (!hostRef.value) return
+
+  if (view && activeKey && activeKey !== nextKey) {
+    saveCurrentDocToCache()
+  }
+
+  if (!nextKey) {
+    activeKey = ''
+    return
+  }
+
+  const cached = cachedDocs.get(nextKey)
+  const nextState = cached ? cached.state : createEditorState(nextContent)
+
+  if (!view) {
+    view = new EditorView({
+      state: nextState,
+      parent: hostRef.value,
+    })
+  } else {
+    view.setState(nextState)
+  }
+
+  activeKey = nextKey
+
+  if (cached) {
+    const effects: StateEffect<unknown>[] = []
+    if (cached.theme !== props.theme) {
+      effects.push(themeCompartment.reconfigure(themeExtension(props.theme)))
+    }
+    if (cached.wysiwyg !== props.wysiwyg) {
+      effects.push(modeCompartment.reconfigure(modeExtension(props.wysiwyg)))
+    }
+    if (cached.readOnly !== (props.readOnly === true)) {
+      effects.push(readOnlyCompartment.reconfigure(readOnlyExtension(props.readOnly === true)))
+    }
+    if (effects.length > 0) {
+      view.dispatch({ effects })
+    }
+    syncViewDoc(nextContent)
+    restoreScroll(cached.scrollTop, cached.scrollLeft)
+  } else {
+    restoreScroll(0, 0)
+  }
+}
+
 onMounted(() => {
-  createEditor(props.modelValue)
+  switchDocument(props.docKey, props.modelValue)
 })
 
 onBeforeUnmount(() => {
   view?.destroy()
   view = null
+  activeKey = ''
+  cachedDocs.clear()
 })
 
 watch(
   () => props.docKey,
-  () => {
-    createEditor(props.modelValue)
+  (nextKey) => {
+    switchDocument(nextKey, props.modelValue)
   }
+)
+
+watch(
+  () => props.openDocKeys,
+  (keys) => {
+    if (!keys) return
+    const openSet = new Set(keys)
+    for (const key of Array.from(cachedDocs.keys())) {
+      if (!openSet.has(key)) {
+        cachedDocs.delete(key)
+      }
+    }
+  },
+  { deep: false }
 )
 
 watch(
   () => props.modelValue,
   (next) => {
-    if (suppressExternal || !view) return
-    const current = view.state.doc.toString()
-    const normalizedNext = view.state.toText(next).toString()
-    const change = computeMinimalChange(current, normalizedNext)
-    if (change) {
-      view.dispatch({
-        changes: change,
-        annotations: externalSyncAnnotation.of(true),
-      })
-    }
+    if (suppressExternal || !view || !activeKey) return
+    syncViewDoc(next)
   }
 )
 
@@ -167,6 +267,16 @@ watch(
     if (!view) return
     view.dispatch({
       effects: modeCompartment.reconfigure(modeExtension(next)),
+    })
+  }
+)
+
+watch(
+  () => props.readOnly,
+  (next) => {
+    if (!view) return
+    view.dispatch({
+      effects: readOnlyCompartment.reconfigure(readOnlyExtension(next === true)),
     })
   }
 )

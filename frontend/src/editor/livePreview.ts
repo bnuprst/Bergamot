@@ -32,6 +32,7 @@ class CheckboxWidget extends WidgetType {
     input.setAttribute('aria-label', 'Toggle task')
     input.addEventListener('mousedown', (e) => {
       e.preventDefault()
+      if (view.state.readOnly) return
       const next = this.checked ? '[ ]' : '[x]'
       view.dispatch({
         changes: { from: this.pos, to: this.pos + 3, insert: next },

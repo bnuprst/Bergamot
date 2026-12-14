@@ -12,9 +12,12 @@ import type {
 import FileTreeItem from './components/FileTreeItem.vue'
 import MarkdownEditor from './components/MarkdownEditor.vue'
 import ExportDialog from './components/ExportDialog.vue'
+import DocumentTabs from './components/DocumentTabs.vue'
 import type { ExportDestination, ExportFormat } from './exportOptions'
-import { NoteLifecycleController, type SaveState } from './noteLifecycle'
-import { isPathInsideWorkspace, relativeFromWorkspace, samePath } from './pathUtils'
+import type { SaveState } from './noteLifecycle'
+import { TabManager, type TabItem } from './tabManager'
+import { isPathInsideWorkspace, pathKey, relativeFromWorkspace, samePath } from './pathUtils'
+import { TreeStateStore } from './treeState'
 import {
   DEFAULT_SIDEBAR_WIDTH,
   KEYBOARD_RESIZE_LARGE_STEP,
@@ -30,17 +33,29 @@ const workspaces = ref<WorkspaceRoot[]>([])
 const openFiles = ref<FileNode[]>([])
 const tags = ref<TagCount[]>([])
 const searchResults = ref<SearchResult[]>([])
-const collapsedWorkspaces = ref<Record<string, boolean>>({})
+const treeState = new TreeStateStore(
+  typeof localStorage !== 'undefined' ? localStorage : null,
+  (snapshot) => {
+    treeStateSnapshot.value = snapshot
+  }
+)
+const treeStateSnapshot = ref(treeState.getSnapshot())
+const EMPTY_COLLAPSED_FOLDERS: ReadonlySet<string> = new Set()
 
 const searchQuery = ref('')
 const activeTag = ref('')
 const searchInputRef = ref<HTMLInputElement | null>(null)
+
+const tabs = ref<TabItem[]>([])
+const activeTabId = ref<string | null>(null)
+const retainedTabIds = ref<string[]>([])
 
 const activeNote = ref<NoteDocument | null>(null)
 const editorContent = ref('')
 const saveState = ref<SaveState>('saved')
 const externalConflict = ref(false)
 const externalDeleted = ref(false)
+const isShuttingDown = ref(false)
 const statusError = ref('')
 const statusNotice = ref('')
 const exportDialogOpen = ref(false)
@@ -237,9 +252,11 @@ function onSidebarResizerKeydown(e: KeyboardEvent) {
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let unsubWorkspace: (() => void) | null = null
 let unsubCloseRequested: (() => void) | null = null
+let unsubCloseCancelled: (() => void) | null = null
 let unsubDiscardClose: (() => void) | null = null
+let activeCloseRequestId = ''
 
-const lifecycle = new NoteLifecycleController({
+const tabManager = new TabManager({
   readFile: (targetPath) => Workspace.ReadFile(targetPath),
   saveFile: (targetPath, content, options) =>
     Workspace.SaveFileChecked(
@@ -255,15 +272,21 @@ const lifecycle = new NoteLifecycleController({
     tags.value = (await Workspace.GetTags()) ?? []
   },
   onAfterMutate: () => refreshWorkspaceData(),
-  onExternalReload: () => {
-    showStatusNotice('Reloaded changes from disk')
+  onExternalReload: (_tabId, _note, isActive) => {
+    if (isActive) {
+      showStatusNotice('Reloaded changes from disk')
+    }
   },
   onStateChange: (next) => {
-    activeNote.value = next.activeNote
-    editorContent.value = next.editorContent
-    saveState.value = next.saveState
-    externalConflict.value = next.externalConflict
-    externalDeleted.value = next.externalDeleted
+    tabs.value = next.tabs
+    activeTabId.value = next.activeTabId
+    retainedTabIds.value = next.retainedTabIds
+    const active = next.activeTab
+    activeNote.value = active ? active.note : null
+    editorContent.value = active ? active.editorContent : ''
+    saveState.value = active ? active.saveState : 'saved'
+    externalConflict.value = active ? active.externalConflict : false
+    externalDeleted.value = active ? active.externalDeleted : false
   },
   onError: (msg) => {
     statusError.value = msg
@@ -271,6 +294,7 @@ const lifecycle = new NoteLifecycleController({
   onClearError: () => {
     statusError.value = ''
   },
+  storage: typeof localStorage !== 'undefined' ? localStorage : null,
 })
 
 const hasAnySource = computed(() => workspaces.value.length > 0 || openFiles.value.length > 0)
@@ -320,11 +344,19 @@ function formatSearchPath(res: SearchResult): string {
 }
 
 function isWorkspaceCollapsed(wsPath: string): boolean {
-  return Boolean(collapsedWorkspaces.value[wsPath])
+  return treeStateSnapshot.value.collapsedWorkspaces.has(pathKey(wsPath))
 }
 
 function toggleWorkspaceCollapse(wsPath: string) {
-  collapsedWorkspaces.value[wsPath] = !collapsedWorkspaces.value[wsPath]
+  treeState.toggleWorkspace(wsPath)
+}
+
+function getCollapsedFolders(wsPath: string): ReadonlySet<string> {
+  return treeStateSnapshot.value.collapsedFoldersByWorkspace.get(pathKey(wsPath)) ?? EMPTY_COLLAPSED_FOLDERS
+}
+
+function toggleDirCollapse(wsPath: string, dirPath: string) {
+  treeState.toggleFolder(wsPath, dirPath)
 }
 
 function applyTheme(mode: 'dark' | 'light') {
@@ -356,8 +388,8 @@ function findNodeInTree(nodes: FileNode[] | null | undefined, targetPath: string
   return null
 }
 
-function syncActiveNoteOwnership() {
-  lifecycle.syncActiveNoteMetadata((note) => {
+function syncOpenNotesOwnership() {
+  tabManager.syncNotesMetadata((note) => {
     if (openFiles.value.some((f) => samePath(f.path, note.path))) {
       if (note.isStandalone && !note.workspacePath && !note.workspaceName && !note.relPath) {
         return null
@@ -405,7 +437,8 @@ async function refreshWorkspaceData() {
     workspaces.value = nextWorkspaces ?? []
     openFiles.value = nextOpenFiles ?? []
     tags.value = nextTags ?? []
-    syncActiveNoteOwnership()
+    treeState.prune(workspaces.value)
+    syncOpenNotesOwnership()
     if (!hasAnySource.value) {
       searchResults.value = []
     } else if (isFiltering.value) {
@@ -421,7 +454,7 @@ async function pickWorkspace() {
   try {
     const dir = await Workspace.PickWorkspace()
     if (dir) {
-      collapsedWorkspaces.value[dir] = false
+      treeState.setWorkspaceCollapsed(dir, false)
       await refreshWorkspaceData()
     }
   } catch (err) {
@@ -439,10 +472,10 @@ async function removeWorkspace(wsPath: string) {
   }
 
   statusError.value = ''
-  await lifecycle.closeScope(matchesClosingWorkspace, async () => {
+  await tabManager.closeScope(matchesClosingWorkspace, async () => {
     await Workspace.RemoveWorkspace(wsPath)
     workspaces.value = workspaces.value.filter((ws) => !samePath(ws.path, wsPath))
-    delete collapsedWorkspaces.value[wsPath]
+    treeState.removeWorkspace(wsPath)
   })
 }
 
@@ -452,7 +485,7 @@ async function pickFiles() {
     const opened = await Workspace.PickFiles()
     if (opened && opened.length > 0) {
       await refreshWorkspaceData()
-      await openNote(opened[0])
+      await tabManager.openTabs(opened)
     }
   } catch (err) {
     statusError.value = String(err)
@@ -461,7 +494,7 @@ async function pickFiles() {
 
 async function closeStandaloneFile(filePath: string) {
   statusError.value = ''
-  await lifecycle.closeScope(
+  await tabManager.closeScope(
     (notePath) => samePath(notePath, filePath),
     async () => {
       await Workspace.CloseStandaloneFile(filePath)
@@ -471,35 +504,43 @@ async function closeStandaloneFile(filePath: string) {
 }
 
 async function openNote(targetPath: string) {
-  await lifecycle.openNote(targetPath)
+  await tabManager.openTab(targetPath)
+}
+
+function activateTab(tabId: string) {
+  tabManager.activateTab(tabId)
+}
+
+async function closeTab(tabId: string) {
+  await tabManager.closeTab(tabId)
 }
 
 async function flushSave(): Promise<boolean> {
-  return lifecycle.flushSave()
+  return tabManager.flushSave()
 }
 
-function onEditorChange(next: string) {
-  lifecycle.onEditorChange(next)
+function onEditorChange(next: string, docKey?: string) {
+  tabManager.onEditorChange(next, docKey)
 }
 
 async function reloadActiveNoteFromDisk() {
-  await lifecycle.reloadFromDisk({ force: true })
+  await tabManager.reloadFromDisk(undefined, { force: true })
 }
 
 async function keepLocalNoteChanges() {
-  await lifecycle.keepLocalChanges()
+  await tabManager.keepLocalChanges()
 }
 
 async function recreateDeletedNote() {
-  await lifecycle.recreateDeletedFile()
+  await tabManager.recreateDeletedFile()
 }
 
 async function acceptExternalNoteDeletion() {
-  await lifecycle.acceptExternalDeletion()
+  await tabManager.acceptExternalDeletion()
 }
 
 function onWindowFocus() {
-  void lifecycle.reloadFromDisk()
+  void tabManager.reloadAllFromDisk()
 }
 
 function defaultNewNoteDir(): string {
@@ -540,7 +581,7 @@ async function renameNote(targetPath: string, currentName: string) {
     selectStem: true,
   })
   if (!next?.trim() || next.trim() === currentName) return
-  await lifecycle.renameNote(targetPath, next.trim())
+  await tabManager.renameNote(targetPath, next.trim())
 }
 
 async function deleteNote(targetPath: string) {
@@ -552,7 +593,7 @@ async function deleteNote(targetPath: string) {
     danger: true,
   })
   if (!confirmed) return
-  await lifecycle.deleteNote(targetPath)
+  await tabManager.deleteNote(targetPath)
 }
 
 async function runSearch() {
@@ -616,13 +657,15 @@ async function handleExport(payload: {
   try {
     const sourcePath = target.path
     let snapshotContent = target.content
-    if (activeNote.value && samePath(activeNote.value.path, sourcePath)) {
-      snapshotContent = editorContent.value
-      if (lifecycle.hasPendingSave()) {
-        await flushSave()
+    const openTab = tabManager.findTabByPath(sourcePath)
+    if (openTab) {
+      snapshotContent = openTab.editorContent
+      if (tabManager.hasPendingSave(openTab.id)) {
+        await tabManager.flushSave(openTab.id)
       }
-      if (activeNote.value && samePath(activeNote.value.path, sourcePath)) {
-        snapshotContent = editorContent.value
+      const updatedTab = tabManager.findTabByPath(sourcePath)
+      if (updatedTab) {
+        snapshotContent = updatedTab.editorContent
       }
     }
 
@@ -671,20 +714,59 @@ async function handleExport(payload: {
 function onGlobalKeydown(e: KeyboardEvent) {
   if (modalState.value || exportDialogOpen.value) return
   const key = e.key.toLowerCase()
-  if ((e.ctrlKey || e.metaKey) && (key === 'k' || key === 'p')) {
+  const mod = e.ctrlKey || e.metaKey
+
+  if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+    if (tabs.value.length > 1) {
+      e.preventDefault()
+      if (e.shiftKey) {
+        tabManager.activatePrevTab()
+      } else {
+        tabManager.activateNextTab()
+      }
+    }
+    return
+  }
+
+  if (mod && !e.altKey && !e.shiftKey && e.key >= '1' && e.key <= '9') {
+    const idx = Number(e.key)
+    if (idx <= tabs.value.length) {
+      e.preventDefault()
+      tabManager.activateTabByIndex(idx)
+    }
+    return
+  }
+
+  if (mod && !e.altKey && key === 'w') {
+    if (activeTabId.value) {
+      e.preventDefault()
+      void tabManager.closeActiveTab()
+    }
+    return
+  }
+
+  if (mod && !e.altKey && key === 's') {
+    if (activeTabId.value) {
+      e.preventDefault()
+      void flushSave()
+    }
+    return
+  }
+
+  if (mod && (key === 'k' || key === 'p')) {
     e.preventDefault()
     searchInputRef.value?.focus()
     searchInputRef.value?.select()
   }
-  if ((e.ctrlKey || e.metaKey) && key === 'n') {
+  if (mod && key === 'n') {
     e.preventDefault()
     void createNote('')
   }
-  if ((e.ctrlKey || e.metaKey) && key === 'o') {
+  if (mod && key === 'o') {
     e.preventDefault()
     void pickFiles()
   }
-  if ((e.ctrlKey || e.metaKey) && key === 'e' && activeNote.value) {
+  if (mod && key === 'e' && activeNote.value) {
     e.preventDefault()
     openExportDialog()
   }
@@ -702,8 +784,8 @@ watch([searchQuery, activeTag], () => {
 })
 
 function onBeforeUnload() {
-  if (lifecycle.hasPendingSave()) {
-    void flushSave()
+  if (tabManager.hasPendingSave()) {
+    void tabManager.flushAllSaves()
   }
 }
 
@@ -717,27 +799,38 @@ onMounted(async () => {
     const reason = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
     void refreshWorkspaceData()
     if (reason === 'fs') {
-      void lifecycle.reloadFromDisk()
+      void tabManager.reloadAllFromDisk()
     }
   })
   unsubCloseRequested = Events.On('app:close-requested', async (ev) => {
     const id = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
+    activeCloseRequestId = id
+    isShuttingDown.value = true
     let ok = false
     try {
-      ok = await flushSave()
+      ok = await tabManager.flushAllSaves()
     } catch {
       ok = false
     }
+    if (activeCloseRequestId === id && !ok) {
+      activeCloseRequestId = ''
+      isShuttingDown.value = false
+    }
     await Events.Emit('app:close-response', { id, ok })
   })
+  unsubCloseCancelled = Events.On('app:close-cancelled', (ev) => {
+    const id = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
+    if (!id || activeCloseRequestId === id) {
+      activeCloseRequestId = ''
+      isShuttingDown.value = false
+    }
+  })
   unsubDiscardClose = Events.On('app:discard-and-close', () => {
-    lifecycle.setDiscardOnClose(true)
+    tabManager.setDiscardOnClose(true)
   })
   await refreshWorkspaceData()
-  const initialNote = await Workspace.GetInitialNote()
-  if (initialNote) {
-    await openNote(initialNote)
-  }
+  const initialNotes = (await Workspace.GetInitialNotes()) ?? []
+  await tabManager.restoreSession(initialNotes)
 })
 
 onBeforeUnmount(() => {
@@ -745,11 +838,12 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('focus', onWindowFocus)
-  lifecycle.dispose()
+  tabManager.dispose()
   if (searchTimer) clearTimeout(searchTimer)
   if (statusNoticeTimer) clearTimeout(statusNoticeTimer)
   unsubWorkspace?.()
   unsubCloseRequested?.()
+  unsubCloseCancelled?.()
   unsubDiscardClose?.()
 })
 </script>
@@ -931,8 +1025,10 @@ onBeforeUnmount(() => {
                   :key="node.path"
                   :node="node"
                   :active-path="activeNote?.path ?? ''"
+                  :collapsed-folders="getCollapsedFolders(ws.path)"
                   :depth="1"
                   @select="openNote"
+                  @toggle-dir="toggleDirCollapse(ws.path, $event)"
                   @create-in="createNote"
                   @rename="renameNote"
                   @delete="deleteNote"
@@ -1017,6 +1113,13 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <DocumentTabs
+        :tabs="tabs"
+        :active-tab-id="activeTabId"
+        @activate="activateTab"
+        @close="closeTab"
+      />
+
       <div v-if="statusError" class="error-banner">
         <span>{{ statusError }}</span>
         <button @click="statusError = ''">×</button>
@@ -1063,16 +1166,19 @@ onBeforeUnmount(() => {
       </div>
 
       <MarkdownEditor
-        v-if="activeNote"
+        v-if="retainedTabIds.length > 0"
+        v-show="Boolean(activeNote && activeTabId)"
         :model-value="editorContent"
-        :doc-key="activeNote.path"
+        :doc-key="activeTabId ?? ''"
+        :open-doc-keys="retainedTabIds"
         :theme="theme"
         :wysiwyg="wysiwyg"
+        :read-only="isShuttingDown"
         @update:model-value="onEditorChange"
         @save="flushSave"
       />
 
-      <div v-else class="welcome">
+      <div v-if="!activeNote" class="welcome">
         <h1>Bergamot</h1>
         <p>Fast WYSIWYG Markdown notes &amp; instant #tag search powered by Go + Wails v3 + CodeMirror 6.</p>
         <div class="welcome-actions">

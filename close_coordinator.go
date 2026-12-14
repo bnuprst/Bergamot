@@ -46,8 +46,9 @@ type closeCoordinator struct {
 	nextSeq           uint64
 	timer             *time.Timer
 	timeout           time.Duration
-	emitCloseRequest  func(id string)
-	closeWindow       func()
+	emitCloseRequest   func(id string)
+	emitCloseCancelled func(id string)
+	closeWindow        func()
 	discardAndClose   func()
 	showUnsavedDialog func(message string, onDiscard func())
 }
@@ -95,7 +96,7 @@ func (c *closeCoordinator) OnCloseResponse(resp CloseResponse) {
 	c.dialogOpen = true
 	c.mu.Unlock()
 
-	c.promptUnsaved(closeSaveFailedMsg)
+	c.promptUnsaved(resp.ID, closeSaveFailedMsg)
 }
 
 func (c *closeCoordinator) onTimeout(reqID string) {
@@ -109,16 +110,21 @@ func (c *closeCoordinator) onTimeout(reqID string) {
 	c.dialogOpen = true
 	c.mu.Unlock()
 
-	c.promptUnsaved(closeSaveTimeoutMsg)
+	c.promptUnsaved(reqID, closeSaveTimeoutMsg)
 }
 
-func (c *closeCoordinator) promptUnsaved(message string) {
+func (c *closeCoordinator) promptUnsaved(reqID string, message string) {
 	go func() {
 		var discardOnce sync.Once
 		defer func() {
 			c.mu.Lock()
 			c.dialogOpen = false
+			cancelled := !c.allowClose
+			emitCancelled := c.emitCloseCancelled
 			c.mu.Unlock()
+			if cancelled && emitCancelled != nil {
+				emitCancelled(reqID)
+			}
 		}()
 		c.showUnsavedDialog(message, func() {
 			discardOnce.Do(func() {

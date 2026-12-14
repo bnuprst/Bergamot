@@ -9,6 +9,11 @@ import type {} from "../github.com/wailsapp/wails/v3/internal/eventdata.js";
 import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
 
 /**
+ * Name of the custom event "app:close-cancelled".
+ */
+export const AppCloseCancelled = "app:close-cancelled";
+
+/**
  * Name of the custom event "app:close-requested".
  */
 export const AppCloseRequested = "app:close-requested";

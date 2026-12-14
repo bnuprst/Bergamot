@@ -17,6 +17,7 @@ func init() {
 	application.RegisterEvent[string]("workspace:changed")
 	application.RegisterEvent[string]("app:close-requested")
 	application.RegisterEvent[CloseResponse]("app:close-response")
+	application.RegisterEvent[string]("app:close-cancelled")
 	application.RegisterEvent[string]("app:discard-and-close")
 }
 
@@ -54,6 +55,9 @@ func main() {
 		timeout: 5 * time.Second,
 		emitCloseRequest: func(id string) {
 			app.Event.Emit("app:close-requested", id)
+		},
+		emitCloseCancelled: func(id string) {
+			app.Event.Emit("app:close-cancelled", id)
 		},
 		closeWindow: func() {
 			win.Close()

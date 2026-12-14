@@ -1,27 +1,29 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed } from 'vue'
 import type { FileNode } from '../../bindings/bergamot/models'
-import { samePath } from '../pathUtils'
+import { pathKey, samePath } from '../pathUtils'
 
 const props = defineProps<{
   node: FileNode
   activePath: string
+  collapsedFolders: ReadonlySet<string>
   depth?: number
 }>()
 
 const emit = defineEmits<{
   (e: 'select', path: string): void
+  (e: 'toggle-dir', dirPath: string): void
   (e: 'create-in', dirPath: string): void
   (e: 'rename', path: string, currentName: string): void
   (e: 'delete', path: string): void
 }>()
 
-const expanded = ref(true)
-const level = props.depth ?? 0
+const expanded = computed(() => !props.collapsedFolders.has(pathKey(props.node.path)))
+const level = computed(() => props.depth ?? 0)
 
 function onClick() {
   if (props.node.isDir) {
-    expanded.value = !expanded.value
+    emit('toggle-dir', props.node.path)
   } else {
     emit('select', props.node.path)
   }
@@ -74,8 +76,10 @@ function onClick() {
         :key="child.path"
         :node="child"
         :active-path="activePath"
+        :collapsed-folders="collapsedFolders"
         :depth="level + 1"
         @select="emit('select', $event)"
+        @toggle-dir="emit('toggle-dir', $event)"
         @create-in="emit('create-in', $event)"
         @rename="(p, n) => emit('rename', p, n)"
         @delete="emit('delete', $event)"

@@ -298,6 +298,7 @@ export class TableWidget extends WidgetType {
     }
 
     const enterCellEdit = (rowIdx: number, colIdx: number) => {
+      if (view.state.readOnly) return
       const el = cellElements[rowIdx]?.[colIdx]
       const cell = getCell(rowIdx, colIdx)
       if (!el || !cell || el.contentEditable === 'true') return
@@ -318,6 +319,7 @@ export class TableWidget extends WidgetType {
       const getRawText = () => (el.textContent ?? '').replace(/\r?\n/g, ' ')
 
       const syncCurrentValue = () => {
+        if (view.state.readOnly) return
         const change = buildCellChange(controller.parsed, rowIdx, colIdx, getRawText())
         if (change) {
           view.dispatch({ changes: change })
@@ -343,6 +345,7 @@ export class TableWidget extends WidgetType {
         if (finished) return
         const rawValue = getRawText().trim()
         detach()
+        if (view.state.readOnly) return
 
         const tableFrom = controller.parsed.from
 
@@ -513,6 +516,7 @@ export class TableWidget extends WidgetType {
         col: number
       } | null
     ) => {
+      if (view.state.readOnly) return
       clearDangerPreview()
       const editingSnapshot: CellOverride | undefined = controller.editing
         ? {

@@ -39,9 +39,10 @@ type FileNode struct {
 
 // WorkspaceRoot represents an open workspace directory and its file tree.
 type WorkspaceRoot struct {
-	Path     string     `json:"path"`
-	Name     string     `json:"name"`
-	Children []FileNode `json:"children"`
+	Path           string     `json:"path"`
+	Name           string     `json:"name"`
+	Children       []FileNode `json:"children"`
+	TreeIncomplete bool       `json:"treeIncomplete,omitempty"`
 }
 
 // NoteDocument is the payload returned when opening a Markdown file.
@@ -123,7 +124,7 @@ type WorkspaceService struct {
 	openFiles       []string          // Canonical slash-separated absolute file paths (standalone)
 	openFileTargets map[string]string // Canonical standalone path -> authorized symlink-resolved real OS path
 	indexEpoch      uint64            // Monotonic counter bumped on mutations to reject stale reindex snapshots
-	initialNote     string            // Optional file to open on startup (e.g., from CLI args)
+	initialNotes    []string          // Optional files to open on startup (e.g., from CLI args)
 	notes           map[string]*indexedNote
 	watcher               *fsnotify.Watcher
 	stopWatch             chan struct{}
@@ -248,8 +249,8 @@ func (s *WorkspaceService) OpenStartupArgs(args []string) {
 		} else if info.Mode().IsRegular() {
 			if opened, err := s.OpenStandaloneFile(arg); err == nil && opened != "" {
 				s.mu.Lock()
-				if s.initialNote == "" {
-					s.initialNote = opened
+				if !containsPath(s.initialNotes, opened) {
+					s.initialNotes = append(s.initialNotes, opened)
 				}
 				s.mu.Unlock()
 			}
@@ -257,13 +258,26 @@ func (s *WorkspaceService) OpenStartupArgs(args []string) {
 	}
 }
 
-// GetInitialNote returns and clears any note path queued for opening on startup.
+// GetInitialNote returns and clears the first note path queued for opening on startup.
 func (s *WorkspaceService) GetInitialNote() string {
+	notes := s.GetInitialNotes()
+	if len(notes) == 0 {
+		return ""
+	}
+	return notes[0]
+}
+
+// GetInitialNotes returns and clears all note paths queued for opening on startup.
+func (s *WorkspaceService) GetInitialNotes() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.initialNote
-	s.initialNote = ""
-	return p
+	if len(s.initialNotes) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.initialNotes))
+	copy(out, s.initialNotes)
+	s.initialNotes = nil
+	return out
 }
 
 // GetWorkspace returns the first open workspace path (for backward compatibility).
@@ -555,14 +569,16 @@ func (s *WorkspaceService) GetWorkspaces() ([]WorkspaceRoot, error) {
 	out := make([]WorkspaceRoot, 0, len(wsList))
 	for _, ws := range wsList {
 		wsOS := osPath(ws)
-		children, err := buildTree(wsOS, "", notesSnapshot)
+		children, incomplete, err := buildTree(wsOS, "", notesSnapshot)
 		if err != nil {
 			children = []FileNode{}
+			incomplete = true
 		}
 		out = append(out, WorkspaceRoot{
-			Path:     ws,
-			Name:     filepath.Base(wsOS),
-			Children: children,
+			Path:           ws,
+			Name:           filepath.Base(wsOS),
+			Children:       children,
+			TreeIncomplete: incomplete,
 		})
 	}
 	return out, nil
@@ -615,18 +631,19 @@ func (s *WorkspaceService) GetTree() ([]FileNode, error) {
 	return workspaces[0].Children, nil
 }
 
-func buildTree(rootOS, relDir string, notes map[string]*indexedNote) ([]FileNode, error) {
+func buildTree(rootOS, relDir string, notes map[string]*indexedNote) ([]FileNode, bool, error) {
 	fullDir := rootOS
 	if relDir != "" {
 		fullDir = filepath.Join(rootOS, filepath.FromSlash(relDir))
 	}
 	entries, err := os.ReadDir(fullDir)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 
 	var dirs []FileNode
 	var files []FileNode
+	incomplete := false
 
 	for _, entry := range entries {
 		name := entry.Name()
@@ -641,9 +658,13 @@ func buildTree(rootOS, relDir string, notes map[string]*indexedNote) ([]FileNode
 		canonPath := filepath.ToSlash(fullPath)
 
 		if entry.IsDir() {
-			children, err := buildTree(rootOS, relPath, notes)
+			children, subIncomplete, err := buildTree(rootOS, relPath, notes)
 			if err != nil {
+				incomplete = true
 				continue
+			}
+			if subIncomplete {
+				incomplete = true
 			}
 			dirs = append(dirs, FileNode{
 				Name:     name,
@@ -680,7 +701,7 @@ func buildTree(rootOS, relDir string, notes map[string]*indexedNote) ([]FileNode
 		return strings.ToLower(files[i].Name) < strings.ToLower(files[j].Name)
 	})
 
-	return append(dirs, files...), nil
+	return append(dirs, files...), incomplete, nil
 }
 
 // ReadFile loads a Markdown document from an open workspace or standalone open file.

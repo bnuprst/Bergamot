@@ -55,10 +55,17 @@ export function ExportNote(req: $models.ExportRequest): $CancellablePromise<$mod
 }
 
 /**
- * GetInitialNote returns and clears any note path queued for opening on startup.
+ * GetInitialNote returns and clears the first note path queued for opening on startup.
  */
 export function GetInitialNote(): $CancellablePromise<string> {
     return $Call.ByID(3591573396);
+}
+
+/**
+ * GetInitialNotes returns and clears all note paths queued for opening on startup.
+ */
+export function GetInitialNotes(): $CancellablePromise<string[] | null> {
+    return $Call.ByID(3875670181);
 }
 
 /**

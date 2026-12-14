@@ -136,4 +136,5 @@ export interface WorkspaceRoot {
     "path": string;
     "name": string;
     "children": FileNode[] | null;
+    "treeIncomplete"?: boolean;
 }

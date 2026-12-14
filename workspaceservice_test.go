@@ -372,6 +372,62 @@ func TestOpenStartupArgs(t *testing.T) {
 	}
 }
 
+func TestOpenStartupArgsMultipleFiles(t *testing.T) {
+	dir := t.TempDir()
+	fileA := filepath.Join(dir, "a.md")
+	fileB := filepath.Join(dir, "b.md")
+	if err := os.WriteFile(fileA, []byte("# A"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("# B"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	svc.OpenStartupArgs([]string{fileA, fileB, fileA})
+
+	got := svc.GetInitialNotes()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 deduplicated initial notes, got %d (%v)", len(got), got)
+	}
+	canonA, _ := canonicalPath(fileA)
+	canonB, _ := canonicalPath(fileB)
+	if !samePath(got[0], canonA) || !samePath(got[1], canonB) {
+		t.Fatalf("expected [%q, %q], got %v", canonA, canonB, got)
+	}
+	if second := svc.GetInitialNotes(); len(second) != 0 {
+		t.Fatalf("expected GetInitialNotes to clear after first call, got %v", second)
+	}
+}
+
+func TestGetWorkspacesMarksTreeIncompleteWhenRootUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	wsDir := filepath.Join(dir, "temp-ws")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc := newTestWorkspaceService()
+	if _, err := svc.AddWorkspace(wsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove the workspace directory to simulate a temporarily inaccessible root
+	if err := os.RemoveAll(wsDir); err != nil {
+		t.Fatal(err)
+	}
+
+	roots, err := svc.GetWorkspaces()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(roots) != 1 {
+		t.Fatalf("expected 1 workspace root, got %d", len(roots))
+	}
+	if !roots[0].TreeIncomplete {
+		t.Fatalf("expected TreeIncomplete=true when workspace root cannot be read")
+	}
+}
+
 func TestRenamedStandaloneFileReceivesWatcherUpdates(t *testing.T) {
 	dir := t.TempDir()
 	origPath := filepath.Join(dir, "solo.md")

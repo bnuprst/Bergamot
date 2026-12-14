@@ -195,3 +195,49 @@ func TestParseCloseResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseCoordinatorEmitsCloseCancelledOnKeepOpenAfterTimeout(t *testing.T) {
+	reqCh := make(chan string, 2)
+	cancelledCh := make(chan string, 2)
+	dialogCh := make(chan struct{}, 2)
+	dismissCh := make(chan struct{})
+
+	c := &closeCoordinator{
+		timeout: 25 * time.Millisecond,
+		emitCloseRequest: func(id string) {
+			reqCh <- id
+		},
+		emitCloseCancelled: func(id string) {
+			cancelledCh <- id
+		},
+		closeWindow:     func() {},
+		discardAndClose: func() {},
+		showUnsavedDialog: func(_ string, _ func()) {
+			dialogCh <- struct{}{}
+			<-dismissCh
+		},
+	}
+
+	if !c.OnWindowClosing() {
+		t.Fatal("expected initial close to be deferred")
+	}
+	reqID := <-reqCh
+
+	select {
+	case <-dialogCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected timeout dialog")
+	}
+
+	// Simulate user clicking "Keep Open"
+	dismissCh <- struct{}{}
+
+	select {
+	case cancelledID := <-cancelledCh:
+		if cancelledID != reqID {
+			t.Fatalf("expected cancelled ID %q, got %q", reqID, cancelledID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected emitCloseCancelled to fire when user chooses Keep Open")
+	}
+}

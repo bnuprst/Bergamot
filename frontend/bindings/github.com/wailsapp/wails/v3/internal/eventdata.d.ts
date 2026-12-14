@@ -12,6 +12,7 @@ import type * as main$0 from "../../../../../bergamot/models.js";
 declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
+            "app:close-cancelled": string;
             "app:close-requested": string;
             "app:close-response": main$0.CloseResponse;
             "app:discard-and-close": string;
