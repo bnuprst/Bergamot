@@ -138,9 +138,11 @@ interface TableDomController {
   editing: {
     rowIdx: number
     colIdx: number
+    input: HTMLTextAreaElement
     getRawText: () => string
+    resizeInput: () => void
     detach: () => void
-    finish: (commit: boolean, nextTarget?: CellNavTarget) => void
+    finish: (commit: boolean, nextTarget?: CellNavTarget, scrollIntoView?: boolean) => void
   } | null
   positionControls: () => void
   applyColumnLayout: () => void
@@ -148,7 +150,7 @@ interface TableDomController {
 }
 
 const controllers = new WeakMap<HTMLElement, TableDomController>()
-let pendingCellFocus: { tableFrom: number; row: number; col: number } | null = null
+let pendingCellFocus: { tableFrom: number; row: number; col: number; scrollIntoView?: boolean } | null = null
 
 export class TableWidget extends WidgetType {
   readonly source: string
@@ -173,7 +175,7 @@ export class TableWidget extends WidgetType {
     const nextParsed = parseMarkdownTable(this.source, this.from)
     if (!nextParsed) return false
 
-    // Keep the DOM (and active contentEditable caret) alive while typing in a cell
+    // Keep the DOM (and active cell input caret) alive while typing in a cell
     // as long as the table grid dimensions and column alignments haven't changed.
     if (
       nextParsed.rows.length !== controller.parsed.rows.length ||
@@ -261,16 +263,6 @@ export class TableWidget extends WidgetType {
       appendInlineMarkdown(el, text)
     }
 
-    const placeCaretAtEnd = (el: HTMLElement) => {
-      const sel = window.getSelection()
-      if (!sel) return
-      const range = document.createRange()
-      range.selectNodeContents(el)
-      range.collapse(false)
-      sel.removeAllRanges()
-      sel.addRange(range)
-    }
-
     const clearDangerPreview = () => {
       for (const row of cellElements) {
         for (const el of row) {
@@ -297,26 +289,50 @@ export class TableWidget extends WidgetType {
       }
     }
 
-    const enterCellEdit = (rowIdx: number, colIdx: number) => {
+    const enterCellEdit = (rowIdx: number, colIdx: number, scrollIntoView = false) => {
       if (view.state.readOnly) return
       const el = cellElements[rowIdx]?.[colIdx]
       const cell = getCell(rowIdx, colIdx)
-      if (!el || !cell || el.contentEditable === 'true') return
+      if (
+        !el ||
+        !cell ||
+        (controller.editing &&
+          controller.editing.rowIdx === rowIdx &&
+          controller.editing.colIdx === colIdx)
+      ) {
+        return
+      }
 
       controller.activeRow = rowIdx
       controller.activeCol = colIdx
       wrap.classList.add('cm-live-table-editing')
 
       const initialText = cell.text
-      el.contentEditable = 'true'
+      const input = document.createElement('textarea')
+      input.className = 'cm-live-cell-input'
+      input.rows = 1
+      input.value = initialText
+      input.setAttribute('aria-label', rowIdx === 0 ? 'Edit table header cell' : 'Edit table cell')
+
       el.classList.add('cm-live-cell-editing')
-      el.textContent = initialText
-      el.focus()
-      placeCaretAtEnd(el)
+      el.textContent = ''
+      el.appendChild(input)
+
+      const resizeInput = () => {
+        const prevHeight = input.style.height
+        input.style.height = 'auto'
+        input.style.height = input.scrollHeight > 0 ? `${input.scrollHeight}px` : prevHeight
+      }
+      resizeInput()
+      input.focus({ preventScroll: true })
+      input.setSelectionRange(initialText.length, initialText.length)
+      if (scrollIntoView) {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      }
 
       let finished = false
 
-      const getRawText = () => (el.textContent ?? '').replace(/\r?\n/g, ' ')
+      const getRawText = () => input.value.replace(/\r?\n/g, ' ')
 
       const syncCurrentValue = () => {
         if (view.state.readOnly) return
@@ -332,20 +348,27 @@ export class TableWidget extends WidgetType {
         if (controller.editing?.detach === detach) {
           controller.editing = null
         }
-        el.contentEditable = 'false'
         el.classList.remove('cm-live-cell-editing')
         wrap.classList.remove('cm-live-table-editing')
-        el.removeEventListener('input', onInput)
-        el.removeEventListener('blur', onBlur)
-        el.removeEventListener('keydown', onKeyDown)
-        el.removeEventListener('paste', onPaste)
+        input.removeEventListener('input', onInput)
+        input.removeEventListener('blur', onBlur)
+        input.removeEventListener('keydown', onKeyDown)
+        input.removeEventListener('paste', onPaste)
+        if (input.parentNode === el) {
+          input.remove()
+        }
       }
 
-      const finish = (commit: boolean, nextTarget?: CellNavTarget) => {
+      const finish = (commit: boolean, nextTarget?: CellNavTarget, scrollIntoView = false) => {
         if (finished) return
         const rawValue = getRawText().trim()
         detach()
-        if (view.state.readOnly) return
+        if (view.state.readOnly) {
+          renderCellContent(el, getCell(rowIdx, colIdx)?.text ?? initialText)
+          controller.applyColumnLayout()
+          controller.positionControls()
+          return
+        }
 
         const tableFrom = controller.parsed.from
 
@@ -356,7 +379,7 @@ export class TableWidget extends WidgetType {
             colIdx,
             commit ? rawValue : initialText
           )
-          pendingCellFocus = { tableFrom, row: getRowCount(), col: 0 }
+          pendingCellFocus = { tableFrom, row: getRowCount(), col: 0, scrollIntoView: true }
           view.dispatch({ changes })
           return
         }
@@ -365,7 +388,12 @@ export class TableWidget extends WidgetType {
         const change = buildCellChange(controller.parsed, rowIdx, colIdx, finalText)
         if (change) {
           if (nextTarget) {
-            pendingCellFocus = { tableFrom, row: nextTarget.row, col: nextTarget.col }
+            pendingCellFocus = {
+              tableFrom,
+              row: nextTarget.row,
+              col: nextTarget.col,
+              scrollIntoView,
+            }
           }
           view.dispatch({ changes: change })
           return
@@ -375,11 +403,12 @@ export class TableWidget extends WidgetType {
         controller.applyColumnLayout()
         controller.positionControls()
         if (nextTarget) {
-          enterCellEdit(nextTarget.row, nextTarget.col)
+          enterCellEdit(nextTarget.row, nextTarget.col, scrollIntoView)
         }
       }
 
       const onInput = () => {
+        resizeInput()
         syncCurrentValue()
         controller.positionControls()
       }
@@ -389,9 +418,26 @@ export class TableWidget extends WidgetType {
       }
 
       const onPaste = (e: ClipboardEvent) => {
+        const rawText = e.clipboardData?.getData('text/plain')
+        if (rawText === undefined || !/\r?\n/.test(rawText)) {
+          return
+        }
         e.preventDefault()
-        const text = (e.clipboardData?.getData('text/plain') ?? '').replace(/\r?\n/g, ' ')
-        document.execCommand('insertText', false, text)
+        const sanitized = rawText.replace(/\r?\n/g, ' ')
+        let inserted = false
+        try {
+          inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, sanitized)
+        } catch {
+          inserted = false
+        }
+        if (!inserted) {
+          const start = input.selectionStart ?? input.value.length
+          const end = input.selectionEnd ?? input.value.length
+          input.setRangeText(sanitized, start, end, 'end')
+          resizeInput()
+          syncCurrentValue()
+          controller.positionControls()
+        }
       }
 
       const onKeyDown = (e: KeyboardEvent) => {
@@ -406,7 +452,7 @@ export class TableWidget extends WidgetType {
           e.stopPropagation()
           const nextRow = rowIdx + 1
           if (nextRow < getRowCount()) {
-            finish(true, { row: nextRow, col: colIdx })
+            finish(true, { row: nextRow, col: colIdx }, true)
           } else {
             finish(true)
           }
@@ -418,29 +464,33 @@ export class TableWidget extends WidgetType {
           const totalCols = controller.parsed.colCount
           if (e.shiftKey) {
             if (colIdx > 0) {
-              finish(true, { row: rowIdx, col: colIdx - 1 })
+              finish(true, { row: rowIdx, col: colIdx - 1 }, true)
             } else if (rowIdx > 0) {
-              finish(true, { row: rowIdx - 1, col: totalCols - 1 })
+              finish(true, { row: rowIdx - 1, col: totalCols - 1 }, true)
             } else {
               finish(true)
             }
           } else {
             if (colIdx + 1 < totalCols) {
-              finish(true, { row: rowIdx, col: colIdx + 1 })
+              finish(true, { row: rowIdx, col: colIdx + 1 }, true)
             } else if (rowIdx + 1 < getRowCount()) {
-              finish(true, { row: rowIdx + 1, col: 0 })
+              finish(true, { row: rowIdx + 1, col: 0 }, true)
             } else {
-              finish(true, 'append-row')
+              finish(true, 'append-row', true)
             }
           }
+          return
+        }
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.stopPropagation()
         }
       }
 
-      controller.editing = { rowIdx, colIdx, getRawText, detach, finish }
-      el.addEventListener('input', onInput)
-      el.addEventListener('blur', onBlur)
-      el.addEventListener('keydown', onKeyDown)
-      el.addEventListener('paste', onPaste)
+      controller.editing = { rowIdx, colIdx, input, getRawText, resizeInput, detach, finish }
+      input.addEventListener('input', onInput)
+      input.addEventListener('blur', onBlur)
+      input.addEventListener('keydown', onKeyDown)
+      input.addEventListener('paste', onPaste)
       controller.positionControls()
     }
 
@@ -463,7 +513,18 @@ export class TableWidget extends WidgetType {
         }
       })
       el.addEventListener('mousedown', (e) => {
-        if (el.contentEditable === 'true') return
+        if (
+          controller.editing &&
+          controller.editing.rowIdx === rowIdx &&
+          controller.editing.colIdx === colIdx
+        ) {
+          if (e.target !== controller.editing.input) {
+            e.preventDefault()
+            e.stopPropagation()
+            controller.editing.input.focus({ preventScroll: true })
+          }
+          return
+        }
         e.preventDefault()
         e.stopPropagation()
         if (controller.editing) {
@@ -541,6 +602,7 @@ export class TableWidget extends WidgetType {
           tableFrom,
           row: nextFocus.row,
           col: nextFocus.col,
+          scrollIntoView: true,
         }
       }
 
@@ -819,6 +881,7 @@ export class TableWidget extends WidgetType {
         if (nextWidth > 0 && nextWidth !== lastMeasuredWidth) {
           applyColumnLayout()
         }
+        controller.editing?.resizeInput()
         positionControls()
       })
       resizeObserver.observe(scrollBox)
@@ -826,6 +889,7 @@ export class TableWidget extends WidgetType {
     }
 
     controller.cleanup = () => {
+      controller.editing?.detach()
       scrollBox.removeEventListener('scroll', onScroll)
       wrap.removeEventListener('mouseenter', onWrapEnter)
       wrap.removeEventListener('mouseleave', onWrapLeave)
@@ -838,7 +902,7 @@ export class TableWidget extends WidgetType {
       pendingCellFocus = null
       requestAnimationFrame(() => {
         applyColumnLayout()
-        enterCellEdit(target.row, target.col)
+        enterCellEdit(target.row, target.col, target.scrollIntoView === true)
       })
     } else if (typeof requestAnimationFrame !== 'undefined') {
       requestAnimationFrame(() => {
@@ -944,7 +1008,27 @@ export const tablePreviewTheme = EditorView.baseTheme({
     outline: '2px solid var(--accent)',
     outlineOffset: '-2px',
     backgroundColor: 'var(--bg-active)',
+  },
+  '.cm-live-table .cm-live-cell-input': {
+    display: 'block',
+    width: '100%',
+    minHeight: '1.55em',
+    padding: '0',
+    margin: '0',
+    border: 'none',
+    outline: 'none',
+    background: 'transparent',
+    color: 'inherit',
+    font: 'inherit',
+    lineHeight: 'inherit',
+    letterSpacing: 'inherit',
+    textAlign: 'inherit',
+    resize: 'none',
+    overflow: 'hidden',
+    caretColor: 'var(--accent)',
     whiteSpace: 'pre-wrap',
+    wordBreak: 'normal',
+    overflowWrap: 'break-word',
   },
   '.cm-live-table .cm-live-cell-danger-preview': {
     backgroundColor: 'color-mix(in srgb, var(--danger) 15%, transparent) !important',
