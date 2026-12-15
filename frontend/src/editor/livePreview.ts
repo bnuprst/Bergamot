@@ -10,6 +10,15 @@ import {
 import { syntaxTree } from '@codemirror/language'
 import type { Tree } from '@lezer/common'
 import { tablePreviewField, tablePreviewTheme } from './tableWidget.ts'
+import {
+  appendHighlightedText,
+  collectSearchMatches,
+  hasOverlappingSearchMatch,
+  searchHighlightRangesEqual,
+  searchHighlightsChanged,
+  sliceOverlappingSearchMatches,
+  type SearchHighlightRange,
+} from './searchHighlight.ts'
 
 class CheckboxWidget extends WidgetType {
   readonly checked: boolean
@@ -74,20 +83,25 @@ class BulletWidget extends WidgetType {
 
 export class CodeLangWidget extends WidgetType {
   readonly language: string
+  readonly matches: readonly SearchHighlightRange[]
 
-  constructor(language: string) {
+  constructor(language: string, matches: readonly SearchHighlightRange[] = []) {
     super()
     this.language = language
+    this.matches = matches
   }
 
   eq(other: CodeLangWidget) {
-    return other.language === this.language
+    return (
+      other.language === this.language &&
+      searchHighlightRangesEqual(other.matches, this.matches)
+    )
   }
 
   toDOM() {
     const span = document.createElement('span')
     span.className = 'cm-live-code-lang'
-    span.textContent = this.language
+    appendHighlightedText(span, this.language, 0, this.matches)
     return span
   }
 }
@@ -155,6 +169,10 @@ export function buildLivePreviewDecorations(
   }
 
   for (const { from, to } of ranges) {
+    const searchMatches = collectSearchMatches(state, from, to)
+    const hasSearchMatch = (rangeFrom: number, rangeTo: number): boolean =>
+      hasOverlappingSearchMatch(searchMatches, rangeFrom, rangeTo)
+
     tree.iterate({
       from,
       to,
@@ -243,16 +261,18 @@ export function buildLivePreviewDecorations(
           if (!active && linkMarks.length >= 2) {
             const openBracket = linkMarks[0]
             const closeBracket = linkMarks[1]
-            decos.push({ from: openBracket.from, to: openBracket.to, deco: hideDeco })
-            decos.push({
-              from: openBracket.to,
-              to: closeBracket.from,
-              deco: Decoration.mark({
-                class: 'cm-live-link',
-                attributes: url ? { title: url, 'data-href': url } : {},
-              }),
-            })
-            decos.push({ from: closeBracket.from, to: node.to, deco: hideDeco })
+            if (!hasSearchMatch(closeBracket.from, node.to)) {
+              decos.push({ from: openBracket.from, to: openBracket.to, deco: hideDeco })
+              decos.push({
+                from: openBracket.to,
+                to: closeBracket.from,
+                deco: Decoration.mark({
+                  class: 'cm-live-link',
+                  attributes: url ? { title: url, 'data-href': url } : {},
+                }),
+              })
+              decos.push({ from: closeBracket.from, to: node.to, deco: hideDeco })
+            }
           }
           return
         }
@@ -281,7 +301,7 @@ export function buildLivePreviewDecorations(
 
         // Horizontal Rule (---)
         if (name === 'HorizontalRule') {
-          if (!lineHasSelection(state, node.from)) {
+          if (!lineHasSelection(state, node.from) && !hasSearchMatch(node.from, node.to)) {
             decos.push({
               from: node.from,
               to: node.to,
@@ -293,6 +313,7 @@ export function buildLivePreviewDecorations(
 
         // Task list checkboxes (- [ ] / - [x])
         if (name === 'TaskMarker') {
+          if (hasSearchMatch(node.from, node.to)) return
           const text = state.doc.sliceString(node.from, node.to)
           const checked = text.toLowerCase() === '[x]'
           decos.push({
@@ -341,9 +362,23 @@ export function buildLivePreviewDecorations(
               ? codeMarks[codeMarks.length - 1]
               : null
           const codeInfo = node.node.getChild('CodeInfo')
-          const language = codeInfo
-            ? state.doc.sliceString(codeInfo.from, codeInfo.to).trim()
-            : ''
+          const rawCodeInfo = codeInfo ? state.doc.sliceString(codeInfo.from, codeInfo.to) : ''
+          const language = rawCodeInfo.trim()
+          const langStartOffset = codeInfo
+            ? codeInfo.from + (rawCodeInfo.length - rawCodeInfo.trimStart().length)
+            : 0
+          const langMatches: SearchHighlightRange[] =
+            codeInfo && language
+              ? sliceOverlappingSearchMatches(
+                  searchMatches,
+                  langStartOffset,
+                  langStartOffset + language.length
+                ).map((m) => ({
+                  from: Math.max(0, m.from - langStartOffset),
+                  to: Math.min(language.length, m.to - langStartOffset),
+                  selected: m.selected,
+                }))
+              : []
 
           let linePos = firstLine.from
           while (linePos <= node.to) {
@@ -359,7 +394,7 @@ export function buildLivePreviewDecorations(
                 decos.push({
                   from: openMark.from,
                   to: line.to,
-                  deco: Decoration.replace({ widget: new CodeLangWidget(language) }),
+                  deco: Decoration.replace({ widget: new CodeLangWidget(language, langMatches) }),
                 })
               } else {
                 addLineDeco(line.from, 'codefence-hidden-top', codeFenceHiddenTopLineDeco)
@@ -432,7 +467,8 @@ const livePreviewPlugin = ViewPlugin.fromClass(
         update.docChanged ||
         update.selectionSet ||
         update.viewportChanged ||
-        syntaxTree(update.state) !== syntaxTree(update.startState)
+        syntaxTree(update.state) !== syntaxTree(update.startState) ||
+        searchHighlightsChanged(update.startState, update.state, update.selectionSet)
       ) {
         this.decorations = buildDecorations(update.view)
       }

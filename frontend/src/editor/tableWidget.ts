@@ -1,5 +1,11 @@
 import { RangeSetBuilder, StateField, type EditorState } from '@codemirror/state'
-import { Decoration, type DecorationSet, EditorView, WidgetType } from '@codemirror/view'
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  type Rect,
+  WidgetType,
+} from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
 import { computeTableColumnLayout } from './tableLayout.ts'
 import {
@@ -10,6 +16,14 @@ import {
   toggleItalic,
   toggleStrikethrough,
 } from './formatting.ts'
+import {
+  appendHighlightedText,
+  collectSearchMatches,
+  mapRawTableCellMatches,
+  searchHighlightRangesEqual,
+  searchHighlightsChanged,
+  type SearchHighlightRange,
+} from './searchHighlight.ts'
 import {
   buildCellAndAppendRowChanges,
   buildCellChange,
@@ -30,42 +44,73 @@ import {
 const inlineTokenSource =
   '(`+)([^`]+?)\\1|\\[([^\\]]+)\\]\\(([^)\\s]+)\\)|\\*\\*([^*]+)\\*\\*|(?<!\\w)__([^_]+)__(?!\\w)|~~([^~]+)~~|\\*([^*]+)\\*|(?<!\\w)_([^_]+)_(?!\\w)'
 
-export function appendInlineMarkdown(container: HTMLElement, text: string) {
+export function appendInlineMarkdown(
+  container: HTMLElement,
+  text: string,
+  matches: readonly SearchHighlightRange[] = [],
+  baseOffset = 0
+) {
   let lastIndex = 0
   const re = new RegExp(inlineTokenSource, 'g')
   let match: RegExpExecArray | null
 
   while ((match = re.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)))
+      appendHighlightedText(
+        container,
+        text.slice(lastIndex, match.index),
+        baseOffset + lastIndex,
+        matches
+      )
     }
 
     if (match[2] !== undefined) {
       const code = document.createElement('code')
       code.className = 'cm-live-inline-code'
-      code.textContent = match[2]
+      appendHighlightedText(code, match[2], baseOffset + match.index + match[1].length, matches)
       container.appendChild(code)
     } else if (match[3] !== undefined && match[4] !== undefined) {
       const a = document.createElement('a')
       a.className = 'cm-live-link'
-      a.textContent = match[3]
+      const labelStart = baseOffset + match.index + 1
+      appendHighlightedText(a, match[3], labelStart, matches)
+      const urlStart = labelStart + match[3].length + 2
+      const urlEnd = urlStart + match[4].length
+      let firstUrlMatch: SearchHighlightRange | null = null
+      let selectedUrlMatch: SearchHighlightRange | null = null
+      for (const m of matches) {
+        if (m.to > urlStart && m.from < urlEnd) {
+          if (!firstUrlMatch) firstUrlMatch = m
+          if (m.selected) {
+            selectedUrlMatch = m
+            break
+          }
+        }
+      }
+      if (firstUrlMatch) {
+        a.classList.add('cm-searchMatch')
+        const attrMatch = selectedUrlMatch ?? firstUrlMatch
+        if (selectedUrlMatch) a.classList.add('cm-searchMatch-selected')
+        a.setAttribute('data-match-from', String(attrMatch.from))
+        a.setAttribute('data-match-to', String(attrMatch.to))
+      }
       a.title = match[4]
       a.setAttribute('data-href', match[4])
       container.appendChild(a)
     } else if (match[5] !== undefined || match[6] !== undefined) {
       const strong = document.createElement('strong')
       strong.className = 'cm-live-strong'
-      appendInlineMarkdown(strong, match[5] ?? match[6])
+      appendInlineMarkdown(strong, match[5] ?? match[6], matches, baseOffset + match.index + 2)
       container.appendChild(strong)
     } else if (match[7] !== undefined) {
       const del = document.createElement('del')
       del.className = 'cm-live-strike'
-      appendInlineMarkdown(del, match[7])
+      appendInlineMarkdown(del, match[7], matches, baseOffset + match.index + 2)
       container.appendChild(del)
     } else if (match[8] !== undefined || match[9] !== undefined) {
       const em = document.createElement('em')
       em.className = 'cm-live-em'
-      appendInlineMarkdown(em, match[8] ?? match[9])
+      appendInlineMarkdown(em, match[8] ?? match[9], matches, baseOffset + match.index + 1)
       container.appendChild(em)
     }
 
@@ -73,7 +118,7 @@ export function appendInlineMarkdown(container: HTMLElement, text: string) {
   }
 
   if (lastIndex < text.length) {
-    container.appendChild(document.createTextNode(text.slice(lastIndex)))
+    appendHighlightedText(container, text.slice(lastIndex), baseOffset + lastIndex, matches)
   }
 }
 
@@ -140,7 +185,9 @@ function createIcon(name: IconName): SVGSVGElement {
 type CellNavTarget = { row: number; col: number } | 'append-row'
 
 interface TableDomController {
+  source: string
   parsed: ParsedTable
+  searchMatches: readonly SearchHighlightRange[]
   activeRow: number
   activeCol: number
   editing: {
@@ -154,6 +201,8 @@ interface TableDomController {
   } | null
   positionControls: () => void
   applyColumnLayout: () => void
+  refreshSearchHighlights: (scrollSelected: boolean) => void
+  coordsAt: (pos: number, side: number) => Rect | null
   cleanup: () => void
 }
 
@@ -164,21 +213,46 @@ export class TableWidget extends WidgetType {
   readonly source: string
   readonly from: number
   readonly to: number
+  readonly searchMatches: readonly SearchHighlightRange[]
 
-  constructor(source: string, from: number, to: number) {
+  constructor(
+    source: string,
+    from: number,
+    to: number,
+    searchMatches: readonly SearchHighlightRange[] = []
+  ) {
     super()
     this.source = source
     this.from = from
     this.to = to
+    this.searchMatches = searchMatches
   }
 
   eq(other: TableWidget) {
-    return other.source === this.source && other.from === this.from && other.to === this.to
+    return (
+      other.source === this.source &&
+      other.from === this.from &&
+      other.to === this.to &&
+      searchHighlightRangesEqual(other.searchMatches, this.searchMatches)
+    )
   }
 
   updateDOM(dom: HTMLElement): boolean {
     const controller = controllers.get(dom)
-    if (!controller || !controller.editing) return false
+    if (!controller) return false
+
+    if (!controller.editing) {
+      if (
+        this.source === controller.source &&
+        this.from === controller.parsed.from &&
+        this.to === controller.parsed.to
+      ) {
+        controller.searchMatches = this.searchMatches
+        controller.refreshSearchHighlights(true)
+        return true
+      }
+      return false
+    }
 
     const nextParsed = parseMarkdownTable(this.source, this.from)
     if (!nextParsed) return false
@@ -193,7 +267,13 @@ export class TableWidget extends WidgetType {
       return false
     }
 
+    const matchesChanged = !searchHighlightRangesEqual(controller.searchMatches, this.searchMatches)
+    controller.source = this.source
     controller.parsed = nextParsed
+    controller.searchMatches = this.searchMatches
+    if (matchesChanged) {
+      controller.refreshSearchHighlights(false)
+    }
     controller.positionControls()
     return true
   }
@@ -201,6 +281,11 @@ export class TableWidget extends WidgetType {
   destroy(dom: HTMLElement) {
     const controller = controllers.get(dom)
     controller?.cleanup()
+  }
+
+  coordsAt(dom: HTMLElement, pos: number, side: number): Rect | null {
+    const controller = controllers.get(dom)
+    return controller ? controller.coordsAt(pos, side) : null
   }
 
   toDOM(view: EditorView) {
@@ -248,12 +333,16 @@ export class TableWidget extends WidgetType {
     }
 
     const controller: TableDomController = {
+      source: this.source,
       parsed: initialParsed,
+      searchMatches: this.searchMatches,
       activeRow: 0,
       activeCol: 0,
       editing: null,
       positionControls: () => {},
       applyColumnLayout,
+      refreshSearchHighlights: () => {},
+      coordsAt: () => null,
       cleanup: () => {},
     }
     controllers.set(wrap, controller)
@@ -266,9 +355,152 @@ export class TableWidget extends WidgetType {
 
     const getRowCount = () => 1 + controller.parsed.rows.length
 
-    const renderCellContent = (el: HTMLTableCellElement, text: string) => {
+    const renderCellContent = (
+      el: HTMLTableCellElement,
+      text: string,
+      cell?: ParsedCell
+    ) => {
       el.textContent = ''
-      appendInlineMarkdown(el, text)
+      const cellMatches = cell
+        ? mapRawTableCellMatches(controller.source, controller.parsed.from, cell, controller.searchMatches)
+        : []
+      appendInlineMarkdown(el, text, cellMatches)
+    }
+
+    const scrollSelectedMatchHorizontallyIntoView = () => {
+      if (scrollBox.scrollWidth <= scrollBox.clientWidth) return
+      const selectedEl = table.querySelector('.cm-searchMatch-selected')
+      if (!selectedEl || typeof selectedEl.getBoundingClientRect !== 'function') return
+      const boxRect = scrollBox.getBoundingClientRect()
+      const elRect = selectedEl.getBoundingClientRect()
+      const pad = 16
+      if (elRect.left < boxRect.left + pad) {
+        scrollBox.scrollLeft = Math.max(0, scrollBox.scrollLeft - (boxRect.left + pad - elRect.left))
+      } else if (elRect.right > boxRect.right - pad) {
+        scrollBox.scrollLeft += elRect.right - (boxRect.right - pad)
+      }
+    }
+
+    const toRect = (el: { getBoundingClientRect: () => DOMRect | Rect }): Rect | null => {
+      const r = el.getBoundingClientRect()
+      if (r.right - r.left <= 0 && r.bottom - r.top <= 0) return null
+      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+    }
+
+    controller.coordsAt = (pos: number): Rect | null => {
+      const docPos = controller.parsed.from + pos
+
+      const resolveCellRect = (
+        cell: ParsedCell,
+        cellEl: HTMLTableCellElement
+      ): Rect | null => {
+        const selectedMatch = controller.searchMatches.find(
+          (m) => m.selected && docPos >= m.from && docPos <= m.to
+        )
+        if (selectedMatch && typeof cellEl.querySelectorAll === 'function') {
+          const mapped = mapRawTableCellMatches(
+            controller.source,
+            controller.parsed.from,
+            cell,
+            [selectedMatch]
+          )[0]
+          const selectedEls = cellEl.querySelectorAll('.cm-searchMatch-selected')
+          if (mapped && selectedEls.length > 0) {
+            const wantFrom = String(mapped.from)
+            const wantTo = String(mapped.to)
+            let union: Rect | null = null
+            for (const el of Array.from(selectedEls)) {
+              if (
+                typeof el.getAttribute === 'function' &&
+                el.getAttribute('data-match-from') === wantFrom &&
+                el.getAttribute('data-match-to') === wantTo &&
+                typeof el.getBoundingClientRect === 'function'
+              ) {
+                const r = toRect(el)
+                if (!r) continue
+                union = union
+                  ? {
+                      left: Math.min(union.left, r.left),
+                      right: Math.max(union.right, r.right),
+                      top: Math.min(union.top, r.top),
+                      bottom: Math.max(union.bottom, r.bottom),
+                    }
+                  : r
+              }
+            }
+            if (union) return union
+          }
+          const fallbackEl = selectedEls[0]
+          if (fallbackEl && typeof fallbackEl.getBoundingClientRect === 'function') {
+            const rect = toRect(fallbackEl)
+            if (rect) return rect
+          }
+        }
+        return toRect(cellEl)
+      }
+
+      const checkRow = (
+        cells: ParsedCell[],
+        rowIdx: number,
+        lineFrom: number,
+        lineTo: number
+      ): Rect | null => {
+        if (docPos < lineFrom || docPos > lineTo) return null
+        for (let colIdx = 0; colIdx < cells.length; colIdx++) {
+          const cell = cells[colIdx]
+          if (!cell.synthetic && docPos >= cell.rawFrom && docPos <= cell.rawTo) {
+            const cellEl = cellElements[rowIdx]?.[colIdx]
+            if (cellEl) return resolveCellRect(cell, cellEl)
+          }
+        }
+        const fallbackEl = cellElements[rowIdx]?.[0]
+        return fallbackEl ? toRect(fallbackEl) : null
+      }
+
+      const headerRect = checkRow(
+        controller.parsed.headers,
+        0,
+        controller.parsed.headerRow.lineFrom,
+        controller.parsed.headerRow.lineTo
+      )
+      if (headerRect) return headerRect
+
+      for (let i = 0; i < controller.parsed.bodyRows.length; i++) {
+        const bodyRow = controller.parsed.bodyRows[i]
+        const bodyRect = checkRow(
+          controller.parsed.rows[i] ?? [],
+          i + 1,
+          bodyRow.lineFrom,
+          bodyRow.lineTo
+        )
+        if (bodyRect) return bodyRect
+      }
+
+      return null
+    }
+
+    controller.refreshSearchHighlights = (scrollSelected: boolean) => {
+      for (let rowIdx = 0; rowIdx < cellElements.length; rowIdx++) {
+        const rowEls = cellElements[rowIdx]
+        if (!rowEls) continue
+        for (let colIdx = 0; colIdx < rowEls.length; colIdx++) {
+          if (
+            controller.editing &&
+            controller.editing.rowIdx === rowIdx &&
+            controller.editing.colIdx === colIdx
+          ) {
+            continue
+          }
+          const cell = getCell(rowIdx, colIdx)
+          const el = rowEls[colIdx]
+          if (cell && el) {
+            renderCellContent(el, cell.text, cell)
+          }
+        }
+      }
+      if (scrollSelected) {
+        scrollSelectedMatchHorizontallyIntoView()
+      }
     }
 
     const clearDangerPreview = () => {
@@ -372,7 +604,8 @@ export class TableWidget extends WidgetType {
         const rawValue = getRawText().trim()
         detach()
         if (view.state.readOnly) {
-          renderCellContent(el, getCell(rowIdx, colIdx)?.text ?? initialText)
+          const currentCell = getCell(rowIdx, colIdx)
+          renderCellContent(el, currentCell?.text ?? initialText, currentCell)
           controller.applyColumnLayout()
           controller.positionControls()
           return
@@ -407,7 +640,8 @@ export class TableWidget extends WidgetType {
           return
         }
 
-        renderCellContent(el, getCell(rowIdx, colIdx)?.text ?? finalText)
+        const currentCell = getCell(rowIdx, colIdx)
+        renderCellContent(el, currentCell?.text ?? finalText, currentCell)
         controller.applyColumnLayout()
         controller.positionControls()
         if (nextTarget) {
@@ -541,7 +775,7 @@ export class TableWidget extends WidgetType {
     ) => {
       const align = initialParsed.alignments[colIdx]
       if (align) el.style.textAlign = align
-      renderCellContent(el, cell.text)
+      renderCellContent(el, cell.text, cell)
       el.addEventListener('mouseenter', () => {
         if (controller.editing) return
         if (controller.activeRow !== rowIdx || controller.activeCol !== colIdx) {
@@ -927,7 +1161,9 @@ export class TableWidget extends WidgetType {
       resizeObserver.observe(table)
     }
 
+    let destroyed = false
     controller.cleanup = () => {
+      destroyed = true
       controller.editing?.detach()
       scrollBox.removeEventListener('scroll', onScroll)
       wrap.removeEventListener('mouseenter', onWrapEnter)
@@ -940,14 +1176,21 @@ export class TableWidget extends WidgetType {
       const target = pendingCellFocus
       pendingCellFocus = null
       requestAnimationFrame(() => {
+        if (destroyed) return
         applyColumnLayout()
         enterCellEdit(target.row, target.col, target.scrollIntoView === true)
       })
     } else if (typeof requestAnimationFrame !== 'undefined') {
       requestAnimationFrame(() => {
+        if (destroyed) return
         applyColumnLayout()
         positionControls()
+        if (!controller.editing && controller.searchMatches.some((m) => m.selected)) {
+          scrollSelectedMatchHorizontallyIntoView()
+        }
       })
+    } else if (controller.searchMatches.some((m) => m.selected)) {
+      scrollSelectedMatchHorizontallyIntoView()
     }
 
     return wrap
@@ -965,11 +1208,12 @@ function buildTableDecorations(state: EditorState): DecorationSet {
       if (node.name !== 'Table') return
       const source = state.doc.sliceString(node.from, node.to)
       if (!parseMarkdownTable(source, node.from)) return false
+      const searchMatches = collectSearchMatches(state, node.from, node.to)
       builder.add(
         node.from,
         node.to,
         Decoration.replace({
-          widget: new TableWidget(source, node.from, node.to),
+          widget: new TableWidget(source, node.from, node.to, searchMatches),
           block: true,
         })
       )
@@ -984,7 +1228,11 @@ export const tablePreviewField = StateField.define<DecorationSet>({
     return buildTableDecorations(state)
   },
   update(decos, tr) {
-    if (tr.docChanged || syntaxTree(tr.state) !== syntaxTree(tr.startState)) {
+    if (
+      tr.docChanged ||
+      syntaxTree(tr.state) !== syntaxTree(tr.startState) ||
+      searchHighlightsChanged(tr.startState, tr.state, tr.selection != null)
+    ) {
       return buildTableDecorations(tr.state)
     }
     return decos
@@ -1074,6 +1322,17 @@ export const tablePreviewTheme = EditorView.baseTheme({
   },
   '.cm-live-table .cm-live-inline-code': {
     wordBreak: 'break-word',
+  },
+  '.cm-live-table .cm-searchMatch': {
+    borderRadius: '2px',
+  },
+  '&dark .cm-live-table .cm-searchMatch.cm-searchMatch-selected': {
+    backgroundColor: 'rgba(114, 161, 255, 0.55)',
+    outline: '1px solid #72a1ff',
+  },
+  '&light .cm-live-table .cm-searchMatch.cm-searchMatch-selected': {
+    backgroundColor: 'rgba(255, 106, 0, 0.45)',
+    outline: '1px solid #ff6a00',
   },
 
   // Zettlr-style floating edge controls
