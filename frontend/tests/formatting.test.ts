@@ -807,3 +807,150 @@ test('applyInlineFormattingToText supports bold, italic, strikethrough, code, an
   const link = applyInlineFormattingToText('docs', 0, 4, insertLink)
   assert.deepEqual(link, { text: '[docs](url)', selectionStart: 7, selectionEnd: 10 })
 })
+
+test('insertLink protects LinkLabel reference identifiers before unlinking', () => {
+  const refLinkDoc = '[see][id]'
+
+  // Selecting or placing cursor inside reference identifier `id` must NOT unlink
+  assert.equal(runCmd(createState(refLinkDoc, 6, 8), insertLink).handled, false) // "id"
+  assert.equal(runCmd(createState(refLinkDoc, 7), insertLink).handled, false) // cursor in "id"
+  assert.equal(runCmd(createState(refLinkDoc, 5, 9), insertLink).handled, false) // "[id]"
+  assert.equal(runCmd(createState(refLinkDoc, 5), insertLink).handled, false) // "[see]|[id]"
+  assert.equal(runCmd(createState(refLinkDoc, 3, 7), insertLink).handled, false) // "e][i"
+  assert.equal(runCmd(createState(refLinkDoc, 6, 8), insertLink).state.doc.toString(), refLinkDoc)
+
+  // Selecting or placing cursor inside visible label `see`, or enclosing the full link, still unlinks
+  assert.equal(runCmd(createState(refLinkDoc, 1, 4), insertLink).state.doc.toString(), 'see')
+  assert.equal(runCmd(createState(refLinkDoc, 2), insertLink).state.doc.toString(), 'see')
+  assert.equal(runCmd(createState(refLinkDoc, 0, refLinkDoc.length), insertLink).state.doc.toString(), 'see')
+
+  // Collapsed reference link empty `[]` identifier is also protected from cursor inside `[]`
+  const collapsedDoc = '[id][]'
+  assert.equal(runCmd(createState(collapsedDoc, 5), insertLink).handled, false)
+  assert.equal(runCmd(createState(collapsedDoc, 1, 3), insertLink).state.doc.toString(), 'id')
+
+  // Prefixed selection cutting into LinkLabel must NOT unlink
+  const listRefDoc = '- [see][id]'
+  assert.equal(runCmd(createState(listRefDoc, 0, 10), insertLink).handled, false)
+  assert.equal(runCmd(createState(listRefDoc, 0, listRefDoc.length), insertLink).state.doc.toString(), '- see')
+})
+
+test('inline formatting expands collapsed and shortcut reference links to preserve reference definitions', () => {
+  // Collapsed reference link: `[id][]` -> `[**id**][id]`
+  const collapsed = '[id][]'
+  const boldCollapsed = runCmd(createState(collapsed, 1, 3), toggleBold)
+  assert.equal(boldCollapsed.handled, true)
+  assert.equal(boldCollapsed.state.doc.toString(), '[**id**][id]')
+  assert.equal(
+    boldCollapsed.state.sliceDoc(boldCollapsed.state.selection.main.from, boldCollapsed.state.selection.main.to),
+    'id'
+  )
+
+  assert.equal(runCmd(createState(collapsed, 1, 3), toggleItalic).state.doc.toString(), '[*id*][id]')
+  assert.equal(runCmd(createState(collapsed, 1, 3), toggleStrikethrough).state.doc.toString(), '[~~id~~][id]')
+  assert.equal(runCmd(createState(collapsed, 1, 3), toggleInlineCode).state.doc.toString(), '[`id`][id]')
+
+  // Partial selection inside collapsed reference link preserves original reference label
+  const partialCollapsed = '[my link][]'
+  assert.equal(
+    runCmd(createState(partialCollapsed, 4, 8), toggleBold).state.doc.toString(),
+    '[my **link**][my link]'
+  )
+
+  // Collapsed cursor inside collapsed reference link also expands
+  assert.equal(
+    runCmd(createState('[id][]', 2), toggleBold).state.doc.toString(),
+    '[i****d][id]'
+  )
+
+  // Multiple selections inside the same collapsed reference link expand only once
+  const multiCollapsedState = EditorState.create({
+    doc: '[one two][]',
+    selection: EditorSelection.create([
+      EditorSelection.range(1, 4),
+      EditorSelection.range(5, 8),
+    ]),
+    extensions: [
+      EditorState.allowMultipleSelections.of(true),
+      markdown({ base: markdownLanguage }),
+    ],
+  })
+  assert.equal(
+    runCmd(multiCollapsedState, toggleBold).state.doc.toString(),
+    '[**one** **two**][one two]'
+  )
+
+  // Shortcut reference link with matching reference definition expands into explicit form
+  const shortcutDoc = 'See [id] for details.\n\n[ID]: https://example.com'
+  const idFrom = shortcutDoc.indexOf('id')
+  const boldShortcut = runCmd(createState(shortcutDoc, idFrom, idFrom + 2), toggleBold)
+  assert.equal(boldShortcut.handled, true)
+  assert.equal(
+    boldShortcut.state.doc.toString(),
+    'See [**id**][id] for details.\n\n[ID]: https://example.com'
+  )
+
+  // Multiline reference definition also counts as a matching reference
+  const multilineRefDoc = '[my link]\n\n[my  link]:\n  https://example.com'
+  assert.equal(
+    runCmd(createState(multilineRefDoc, 4, 8), toggleItalic).state.doc.toString(),
+    '[my *link*][my link]\n\n[my  link]:\n  https://example.com'
+  )
+
+  // Plain bracketed text without a matching reference definition is NOT expanded
+  const plainBracketDoc = 'Status: [TODO] later'
+  const todoFrom = plainBracketDoc.indexOf('TODO')
+  assert.equal(
+    runCmd(createState(plainBracketDoc, todoFrom, todoFrom + 4), toggleBold).state.doc.toString(),
+    'Status: [**TODO**] later'
+  )
+
+  // Reference definition inside a fenced code block does NOT count
+  const fencedRefDoc = '[TODO]\n\n```md\n[TODO]: https://example.com\n```'
+  assert.equal(
+    runCmd(createState(fencedRefDoc, 1, 5), toggleBold).state.doc.toString(),
+    '[**TODO**]\n\n```md\n[TODO]: https://example.com\n```'
+  )
+
+  // Valid LinkReference definitions inside lists ARE recognized via syntax tree
+  const listRefDefDoc = '[id]\n\n- [id]: https://example.com'
+  assert.equal(
+    runCmd(createState(listRefDefDoc, 1, 3), toggleBold).state.doc.toString(),
+    '[**id**][id]\n\n- [id]: https://example.com'
+  )
+  const orderedListRefDefDoc = '[id]\n\n1. [id]: https://example.com'
+  assert.equal(
+    runCmd(createState(orderedListRefDefDoc, 1, 3), toggleBold).state.doc.toString(),
+    '[**id**][id]\n\n1. [id]: https://example.com'
+  )
+
+  // Definitions inside HTML comments or paragraph continuations are NOT real LinkReference nodes
+  const htmlCommentRefDoc = '[id]\n\n<!--\n[id]: https://example.com\n-->'
+  assert.equal(
+    runCmd(createState(htmlCommentRefDoc, 1, 3), toggleBold).state.doc.toString(),
+    '[**id**]\n\n<!--\n[id]: https://example.com\n-->'
+  )
+  const paragraphContinuationRefDoc = '[id]\n\nsome text\n[id]: https://example.com'
+  assert.equal(
+    runCmd(createState(paragraphContinuationRefDoc, 1, 3), toggleBold).state.doc.toString(),
+    '[**id**]\n\nsome text\n[id]: https://example.com'
+  )
+
+  // Wrapping the ENTIRE link from outside preserves the reference without expanding
+  assert.equal(
+    runCmd(createState('[id][]', 0, 6), toggleBold).state.doc.toString(),
+    '**[id][]**'
+  )
+  assert.equal(
+    runCmd(createState('[id]\n\n[id]: https://example.com', 0, 4), toggleBold).state.doc.toString(),
+    '**[id]**\n\n[id]: https://example.com'
+  )
+})
+
+test('shortcut reference preservation works in large (~2.2 MB) documents without timing out', () => {
+  const filler = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit.\n\n'.repeat(38000)
+  const doc = `[id]\n\n${filler}[id]: https://example.com\n`
+  const res = runCmd(createState(doc, 1, 3), toggleBold)
+  assert.equal(res.handled, true)
+  assert.ok(res.state.doc.toString().startsWith('[**id**][id]\n\n'))
+})

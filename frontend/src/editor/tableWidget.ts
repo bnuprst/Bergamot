@@ -1,4 +1,5 @@
-import { RangeSetBuilder, StateField, type EditorState } from '@codemirror/state'
+import { isolateHistory, redo, undo, undoDepth } from '@codemirror/commands'
+import { RangeSetBuilder, StateField, Transaction, type EditorState } from '@codemirror/state'
 import {
   Decoration,
   type DecorationSet,
@@ -10,6 +11,7 @@ import { syntaxTree } from '@codemirror/language'
 import { computeTableColumnLayout } from './tableLayout.ts'
 import {
   applyInlineFormattingToText,
+  collectLinkReferenceLabels,
   insertLink,
   toggleBold,
   toggleInlineCode,
@@ -184,6 +186,40 @@ function createIcon(name: IconName): SVGSVGElement {
 
 type CellNavTarget = { row: number; col: number } | 'append-row'
 
+function getTransactionChangedRange(tr: Transaction): { from: number; to: number } | null {
+  let minFrom = Infinity
+  let maxTo = -1
+  tr.changes.iterChangedRanges((fromA, toA) => {
+    if (fromA < minFrom) minFrom = fromA
+    if (toA > maxTo) maxTo = toA
+  })
+  return maxTo >= 0 ? { from: minFrom, to: maxTo } : null
+}
+
+function computeCaretAfterExternalTextChange(oldText: string, newText: string): number {
+  let prefix = 0
+  const minLen = Math.min(oldText.length, newText.length)
+  while (prefix < minLen && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) {
+    prefix++
+  }
+  let suffix = 0
+  while (
+    suffix < minLen - prefix &&
+    oldText.charCodeAt(oldText.length - 1 - suffix) ===
+      newText.charCodeAt(newText.length - 1 - suffix)
+  ) {
+    suffix++
+  }
+  let caret = newText.length - suffix
+  if (caret > 0 && caret < newText.length) {
+    const prevCode = newText.charCodeAt(caret - 1)
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      caret++
+    }
+  }
+  return caret
+}
+
 interface TableDomController {
   source: string
   parsed: ParsedTable
@@ -194,7 +230,9 @@ interface TableDomController {
     rowIdx: number
     colIdx: number
     input: HTMLTextAreaElement
+    isSyncing: boolean
     getRawText: () => string
+    syncFromDoc: (nextText: string, updateCancelBaseline?: boolean) => void
     resizeInput: () => void
     detach: () => void
     finish: (commit: boolean, nextTarget?: CellNavTarget, scrollIntoView?: boolean) => void
@@ -267,11 +305,21 @@ export class TableWidget extends WidgetType {
       return false
     }
 
+    const sourceChanged = this.source !== controller.source
     const matchesChanged = !searchHighlightRangesEqual(controller.searchMatches, this.searchMatches)
     controller.source = this.source
     controller.parsed = nextParsed
     controller.searchMatches = this.searchMatches
-    if (matchesChanged) {
+    if (!controller.editing.isSyncing && sourceChanged) {
+      const { rowIdx, colIdx } = controller.editing
+      const nextRow = rowIdx === 0 ? nextParsed.headers : nextParsed.rows[rowIdx - 1]
+      const nextCell = nextRow?.[colIdx]
+      if (nextCell) {
+        controller.editing.syncFromDoc(nextCell.text, true)
+      }
+      controller.refreshSearchHighlights(false)
+      controller.applyColumnLayout()
+    } else if (matchesChanged) {
       controller.refreshSearchHighlights(false)
     }
     controller.positionControls()
@@ -529,6 +577,17 @@ export class TableWidget extends WidgetType {
       }
     }
 
+    const anchorSelectionInTable = (pos: number) => {
+      if (view.state.readOnly || !view.state.selection) return
+      const main = view.state.selection.main
+      if (main.from >= controller.parsed.from && main.to <= controller.parsed.to) return
+      const clamped = Math.max(0, Math.min(view.state.doc.length, pos))
+      view.dispatch({
+        selection: { anchor: clamped },
+        annotations: Transaction.addToHistory.of(false),
+      })
+    }
+
     const enterCellEdit = (rowIdx: number, colIdx: number, scrollIntoView = false) => {
       if (view.state.readOnly) return
       const el = cellElements[rowIdx]?.[colIdx]
@@ -571,14 +630,75 @@ export class TableWidget extends WidgetType {
       }
 
       let finished = false
+      let hasDispatchedInSession = false
+      let pendingSyncKind: 'type' | 'paste' = 'type'
+      let sessionSteps = 0
+      let cancelBaselineText = initialText
+      let lastEditWasUnsyncedWhitespace = false
+      let pendingRedoWhitespace: { value: string; stepsBack: number } | null = null
 
       const getRawText = () => input.value.replace(/\r?\n/g, ' ')
 
-      const syncCurrentValue = () => {
+      const syncFromDoc = (nextText: string, fromExternalUpdate = false) => {
+        if (fromExternalUpdate && (!hasDispatchedInSession || sessionSteps <= 0)) {
+          cancelBaselineText = nextText
+        }
+        const prevText = input.value
+        if (getRawText() === nextText && prevText === nextText) return
+        const caret = computeCaretAfterExternalTextChange(prevText, nextText)
+        input.value = nextText
+        if (typeof input.setSelectionRange === 'function') {
+          input.setSelectionRange(caret, caret)
+        }
+        resizeInput()
+      }
+
+      const syncCurrentValue = (kind: 'type' | 'format' | 'paste' = 'type') => {
         if (view.state.readOnly) return
-        const change = buildCellChange(controller.parsed, rowIdx, colIdx, getRawText())
-        if (change) {
-          view.dispatch({ changes: change })
+        const rawText = getRawText()
+        const change = buildCellChange(controller.parsed, rowIdx, colIdx, rawText)
+        if (!change) {
+          const currentCellText = getCell(rowIdx, colIdx)?.text ?? ''
+          lastEditWasUnsyncedWhitespace = rawText !== currentCellText
+          return
+        }
+        lastEditWasUnsyncedWhitespace = false
+        const annotations =
+          kind === 'format' || kind === 'paste'
+            ? [isolateHistory.of('full')]
+            : !hasDispatchedInSession
+              ? [isolateHistory.of('before')]
+              : []
+        const userEvent =
+          kind === 'format'
+            ? 'input.format'
+            : kind === 'paste'
+              ? 'input.paste'
+              : 'input.type'
+        const depthBefore = undoDepth(view.state)
+        const wasFirstInSession = !hasDispatchedInSession
+        hasDispatchedInSession = true
+        if (controller.editing) {
+          controller.editing.isSyncing = true
+        }
+        try {
+          anchorSelectionInTable(change.from)
+          view.dispatch({
+            changes: change,
+            annotations,
+            userEvent,
+          })
+        } finally {
+          if (controller.editing) {
+            controller.editing.isSyncing = false
+          }
+        }
+        const depthAfter = undoDepth(view.state)
+        if (wasFirstInSession || depthAfter !== depthBefore) {
+          if (sessionSteps < 0) {
+            sessionSteps = 0
+          }
+          sessionSteps++
         }
       }
 
@@ -618,14 +738,15 @@ export class TableWidget extends WidgetType {
             controller.parsed,
             rowIdx,
             colIdx,
-            commit ? rawValue : initialText
+            commit ? rawValue : cancelBaselineText
           )
           pendingCellFocus = { tableFrom, row: getRowCount(), col: 0, scrollIntoView: true }
+          anchorSelectionInTable(changes[0].from)
           view.dispatch({ changes })
           return
         }
 
-        const finalText = commit ? rawValue : initialText
+        const finalText = commit ? rawValue : cancelBaselineText
         const change = buildCellChange(controller.parsed, rowIdx, colIdx, finalText)
         if (change) {
           if (nextTarget) {
@@ -636,6 +757,7 @@ export class TableWidget extends WidgetType {
               scrollIntoView,
             }
           }
+          anchorSelectionInTable(change.from)
           view.dispatch({ changes: change })
           return
         }
@@ -649,9 +771,14 @@ export class TableWidget extends WidgetType {
         }
       }
 
-      const onInput = () => {
+      const onInput = (e: Event) => {
+        pendingRedoWhitespace = null
+        const inputType = (e as InputEvent).inputType
+        const kind =
+          pendingSyncKind === 'paste' || inputType === 'insertFromPaste' ? 'paste' : 'type'
+        pendingSyncKind = 'type'
         resizeInput()
-        syncCurrentValue()
+        syncCurrentValue(kind)
         controller.positionControls()
       }
 
@@ -667,25 +794,95 @@ export class TableWidget extends WidgetType {
         e.preventDefault()
         const sanitized = rawText.replace(/\r?\n/g, ' ')
         let inserted = false
+        pendingSyncKind = 'paste'
         try {
           inserted = typeof document.execCommand === 'function' && document.execCommand('insertText', false, sanitized)
         } catch {
           inserted = false
         }
         if (!inserted) {
+          pendingRedoWhitespace = null
+          pendingSyncKind = 'type'
           const start = input.selectionStart ?? input.value.length
           const end = input.selectionEnd ?? input.value.length
           input.setRangeText(sanitized, start, end, 'end')
           resizeInput()
-          syncCurrentValue()
+          syncCurrentValue('paste')
           controller.positionControls()
         }
+      }
+
+      const runHistoryCommand = (cmd: typeof undo) => {
+        let handled = false
+        cmd({
+          state: view.state,
+          dispatch(tr) {
+            handled = true
+            const changedRange = getTransactionChangedRange(tr)
+            const staysInTable =
+              changedRange !== null &&
+              changedRange.from >= controller.parsed.from &&
+              changedRange.to <= controller.parsed.to
+            if (staysInTable && tr.scrollIntoView) {
+              ;(tr as { scrollIntoView: boolean }).scrollIntoView = false
+            }
+            view.dispatch(tr)
+          },
+        })
+        return handled
       }
 
       const onKeyDown = (e: KeyboardEvent) => {
         const mod = e.ctrlKey || e.metaKey
         if (mod && !e.altKey) {
           const key = e.key.toLowerCase()
+          if (key === 'z' && !e.shiftKey) {
+            e.preventDefault()
+            e.stopPropagation()
+            const currentCellText = getCell(rowIdx, colIdx)?.text ?? ''
+            if (lastEditWasUnsyncedWhitespace && getRawText() !== currentCellText) {
+              lastEditWasUnsyncedWhitespace = false
+              pendingRedoWhitespace = { value: input.value, stepsBack: 0 }
+              syncFromDoc(currentCellText)
+              controller.positionControls()
+              return
+            }
+            lastEditWasUnsyncedWhitespace = false
+            if (hasDispatchedInSession) {
+              sessionSteps--
+            }
+            const undone = runHistoryCommand(undo)
+            if (!undone && hasDispatchedInSession) {
+              sessionSteps++
+            }
+            if (undone && pendingRedoWhitespace !== null) {
+              pendingRedoWhitespace.stepsBack++
+            }
+            return
+          }
+          if ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey)) {
+            e.preventDefault()
+            e.stopPropagation()
+            if (pendingRedoWhitespace !== null && pendingRedoWhitespace.stepsBack === 0) {
+              const restored = pendingRedoWhitespace.value
+              pendingRedoWhitespace = null
+              lastEditWasUnsyncedWhitespace = true
+              syncFromDoc(restored)
+              controller.positionControls()
+              return
+            }
+            if (hasDispatchedInSession) {
+              sessionSteps++
+            }
+            const redone = runHistoryCommand(redo)
+            if (!redone && hasDispatchedInSession) {
+              sessionSteps--
+            }
+            if (redone && pendingRedoWhitespace !== null) {
+              pendingRedoWhitespace.stepsBack--
+            }
+            return
+          }
           const formatCmd =
             !e.shiftKey && key === 'b'
               ? toggleBold
@@ -703,12 +900,19 @@ export class TableWidget extends WidgetType {
             e.stopPropagation()
             const start = input.selectionStart ?? 0
             const end = input.selectionEnd ?? start
-            const formatted = applyInlineFormattingToText(input.value, start, end, formatCmd)
+            const referenceLabels =
+              formatCmd !== insertLink && input.value.includes('[') && view.state?.doc
+                ? collectLinkReferenceLabels(view.state)
+                : undefined
+            const formatted = applyInlineFormattingToText(input.value, start, end, formatCmd, {
+              referenceLabels,
+            })
             if (formatted) {
+              pendingRedoWhitespace = null
               input.value = formatted.text
               input.setSelectionRange(formatted.selectionStart, formatted.selectionEnd)
               resizeInput()
-              syncCurrentValue()
+              syncCurrentValue('format')
               controller.positionControls()
             }
             return
@@ -759,7 +963,17 @@ export class TableWidget extends WidgetType {
         }
       }
 
-      controller.editing = { rowIdx, colIdx, input, getRawText, resizeInput, detach, finish }
+      controller.editing = {
+        rowIdx,
+        colIdx,
+        input,
+        isSyncing: false,
+        getRawText,
+        syncFromDoc,
+        resizeInput,
+        detach,
+        finish,
+      }
       input.addEventListener('input', onInput)
       input.addEventListener('blur', onBlur)
       input.addEventListener('keydown', onKeyDown)
@@ -879,6 +1093,7 @@ export class TableWidget extends WidgetType {
         }
       }
 
+      anchorSelectionInTable(changes[0].from)
       view.dispatch({ changes })
     }
 

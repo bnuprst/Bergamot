@@ -3,6 +3,7 @@ import {
   EditorSelection,
   EditorState,
   type Extension,
+  Facet,
   Prec,
   type SelectionRange,
   type StateCommand,
@@ -15,6 +16,7 @@ import type { SyntaxNode, Tree } from '@lezer/common'
 const BLOCKED_CONTAINER_NODES = new Set(['FencedCode', 'CodeBlock', 'Table'])
 const PROTECTED_INLINE_ALL = new Set(['URL', 'LinkLabel', 'InlineCode'])
 const PROTECTED_INLINE_URL_ONLY = new Set(['URL', 'LinkLabel'])
+const PROTECTED_LINK_LABEL = new Set(['LinkLabel'])
 const URL_OWNER_NODES = new Set(['Link', 'Image', 'Autolink', 'LinkReference'])
 
 function getTreeForSelection(state: EditorState): Tree | null {
@@ -924,6 +926,127 @@ function findAdjacentInlineNodeCursorTarget(
   return check(tree.resolveInner(pos, -1)) ?? check(tree.resolveInner(pos, 1))
 }
 
+function normalizeRefLabel(label: string): string {
+  return label.trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+const EMPTY_REF_LABELS: ReadonlySet<string> = new Set()
+
+const externalReferenceLabelsFacet = Facet.define<ReadonlySet<string>, ReadonlySet<string>>({
+  combine(values) {
+    if (values.length === 0) return EMPTY_REF_LABELS
+    const merged = new Set<string>()
+    for (const set of values) {
+      for (const label of set) {
+        const normalized = normalizeRefLabel(label)
+        if (normalized) merged.add(normalized)
+      }
+    }
+    return merged
+  },
+})
+
+export function collectLinkReferenceLabels(state: EditorState): Set<string> {
+  const labels = new Set<string>()
+  if (!state.doc.toString().includes(']:')) {
+    return labels
+  }
+  const fullTree =
+    ensureSyntaxTree(state, state.doc.length, Infinity) ??
+    markdownLanguage.parser.parse(state.doc.toString())
+
+  fullTree.iterate({
+    enter(nodeRef) {
+      if (nodeRef.name === 'LinkReference') {
+        const labelNode = nodeRef.node.getChild('LinkLabel')
+        if (labelNode && labelNode.to - labelNode.from >= 2) {
+          const raw = state.doc.sliceString(labelNode.from + 1, labelNode.to - 1)
+          const normalized = normalizeRefLabel(raw)
+          if (normalized) {
+            labels.add(normalized)
+          }
+        }
+        return false
+      }
+      if (
+        nodeRef.name === 'Paragraph' ||
+        nodeRef.name === 'FencedCode' ||
+        nodeRef.name === 'CodeBlock' ||
+        nodeRef.name === 'Table' ||
+        nodeRef.name === 'HTMLBlock'
+      ) {
+        return false
+      }
+    },
+  })
+  return labels
+}
+
+interface ExpandableRefLink {
+  key: string
+  change: ChangeSpec
+}
+
+function findExpandableReferenceLink(
+  state: EditorState,
+  tree: Tree,
+  from: number,
+  to: number,
+  getDocRefLabels: () => ReadonlySet<string>
+): ExpandableRefLink | null {
+  const check = (startNode: SyntaxNode | null): ExpandableRefLink | null => {
+    let node = startNode
+    while (node) {
+      if (node.name === 'Link') {
+        const marks = node.getChildren('LinkMark')
+        if (marks.length === 2) {
+          const openBracket = marks[0]
+          const closeBracket = marks[1]
+          if (from >= openBracket.to && to <= closeBracket.from) {
+            const rawLabel = state.doc.sliceString(openBracket.to, closeBracket.from)
+            if (rawLabel.trim().length === 0) return null
+
+            const linkLabel = node.getChild('LinkLabel')
+            if (linkLabel) {
+              // Collapsed reference link: `[id][]`
+              if (
+                linkLabel.from === closeBracket.to &&
+                state.doc.sliceString(linkLabel.from, linkLabel.to) === '[]'
+              ) {
+                return {
+                  key: `${node.from}:${node.to}`,
+                  change: { from: linkLabel.from, to: linkLabel.to, insert: `[${rawLabel}]` },
+                }
+              }
+              return null
+            }
+
+            // Shortcut reference link: `[id]` with a matching LinkReference definition
+            if (!node.getChild('URL') && closeBracket.to === node.to) {
+              const normalized = normalizeRefLabel(rawLabel)
+              const hasRef =
+                normalized.length > 0 &&
+                (state.facet(externalReferenceLabelsFacet).has(normalized) ||
+                  getDocRefLabels().has(normalized))
+              if (hasRef) {
+                return {
+                  key: `${node.from}:${node.to}`,
+                  change: { from: closeBracket.to, to: closeBracket.to, insert: `[${rawLabel}]` },
+                }
+              }
+            }
+          }
+        }
+        return null
+      }
+      node = node.parent
+    }
+    return null
+  }
+
+  return check(tree.resolveInner(from, 1)) ?? check(tree.resolveInner(from, -1))
+}
+
 function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
   return ({ state, dispatch }) => {
     if (state.readOnly) return false
@@ -937,6 +1060,21 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
       customSelection?: (changesDesc: { mapPos: (pos: number, assoc?: number) => number }) => SelectionRange
     }> = []
     const unwrappedKeys = new Set<string>()
+    const expandedRefLinks = new Set<string>()
+    let cachedDocRefLabels: ReadonlySet<string> | null = null
+    const getDocRefLabels = () => {
+      if (cachedDocRefLabels === null) {
+        cachedDocRefLabels = collectLinkReferenceLabels(state)
+      }
+      return cachedDocRefLabels
+    }
+    const maybeExpandRefLink = (from: number, to: number) => {
+      const expandable = findExpandableReferenceLink(state, tree, from, to, getDocRefLabels)
+      if (expandable && !expandedRefLinks.has(expandable.key)) {
+        expandedRefLinks.add(expandable.key)
+        changes.push(expandable.change)
+      }
+    }
     const partialGroups = new Map<
       string,
       {
@@ -973,6 +1111,7 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
             { from: match.openFrom, to: match.openTo, insert: '' },
             { from: match.closeFrom, to: match.closeTo, insert: '' }
           )
+          maybeExpandRefLink(match.openFrom, match.closeTo)
         }
         const wasBackward = range.anchor > range.head
         const origFrom = range.from
@@ -1016,6 +1155,7 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
         const marker = spec.marker
         const pos = range.from
         changes.push({ from: pos, to: pos, insert: marker + marker })
+        maybeExpandRefLink(pos, pos)
         nextRanges.push({
           anchor: pos,
           head: pos,
@@ -1050,6 +1190,7 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
                 { from: m.openFrom, to: m.openTo, insert: '' },
                 { from: m.closeFrom, to: m.closeTo, insert: '' }
               )
+              maybeExpandRefLink(m.openFrom, m.closeTo)
             }
             const firstMatch = matches[0]!
             const lastMatch = matches[matches.length - 1]!
@@ -1088,6 +1229,7 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
               if (firstWrapFrom === null) firstWrapFrom = wrapped.effFrom
               lastWrapTo = wrapped.effTo
               changes.push(...wrapped.changes)
+              maybeExpandRefLink(wrapped.effFrom, wrapped.effTo)
             }
 
             const selFrom = firstWrapFrom ?? range.from
@@ -1128,6 +1270,7 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
             { from: segMatch.openFrom, to: segMatch.openTo, insert: '' },
             { from: segMatch.closeFrom, to: segMatch.closeTo, insert: '' }
           )
+          maybeExpandRefLink(segMatch.openFrom, segMatch.closeTo)
           nextRanges.push({
             anchor: range.anchor,
             head: range.head,
@@ -1179,6 +1322,7 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
 
         const wrapped = buildInlineWrapChange(state, tree, wrapFrom, wrapTo, spec)
         changes.push(...wrapped.changes)
+        maybeExpandRefLink(wrapped.effFrom, wrapped.effTo)
 
         nextRanges.push({
           anchor: range.anchor,
@@ -1203,6 +1347,7 @@ function createInlineToggleCommand(spec: InlineFormatSpec): StateCommand {
         group.items
       )
       changes.push(change)
+      maybeExpandRefLink(group.partial.nodeFrom, group.partial.nodeTo)
       for (const [rangeIndex, sel] of selections.entries()) {
         nextRanges[rangeIndex].customSelection = (changeDesc) => {
           const start = changeDesc.mapPos(group.partial.nodeFrom, -1) + sel.offset
@@ -1330,7 +1475,12 @@ export const insertLink: StateCommand = ({ state, dispatch }) => {
   }
 
   for (const range of state.selection.ranges) {
-    if (rangeIntersectsBlockedNode(tree, range.from, range.to)) {
+    if (
+      rangeIntersectsBlockedNode(tree, range.from, range.to) ||
+      rangeViolatesProtectedInline(tree, range.from, range.to, PROTECTED_LINK_LABEL, {
+        allowEnclosingOwnedUrl: true,
+      })
+    ) {
       rangeBuilders.push((changeDesc) =>
         EditorSelection.range(changeDesc.mapPos(range.anchor), changeDesc.mapPos(range.head))
       )
@@ -1385,7 +1535,11 @@ export const insertLink: StateCommand = ({ state, dispatch }) => {
       })
     } else {
       const segments = splitIntoInlineSegments(state, tree, range.from, range.to).filter(
-        (seg) => !rangeIntersectsBlockedNode(tree, seg.from, seg.to)
+        (seg) =>
+          !rangeIntersectsBlockedNode(tree, seg.from, seg.to) &&
+          !rangeViolatesProtectedInline(tree, seg.from, seg.to, PROTECTED_LINK_LABEL, {
+            allowEnclosingOwnedUrl: true,
+          })
       )
       if (segments.length === 0) {
         rangeBuilders.push((changeDesc) =>
@@ -1697,14 +1851,19 @@ export function applyInlineFormattingToText(
   text: string,
   selectionStart: number,
   selectionEnd: number,
-  command: StateCommand
+  command: StateCommand,
+  options?: { referenceLabels?: ReadonlySet<string> }
 ): { text: string; selectionStart: number; selectionEnd: number } | null {
   const from = Math.max(0, Math.min(text.length, selectionStart))
   const to = Math.max(0, Math.min(text.length, selectionEnd))
+  const extensions: Extension[] = [markdown({ base: markdownLanguage })]
+  if (options?.referenceLabels && options.referenceLabels.size > 0) {
+    extensions.push(externalReferenceLabelsFacet.of(options.referenceLabels))
+  }
   const state = EditorState.create({
     doc: text,
     selection: EditorSelection.range(from, to),
-    extensions: [markdown({ base: markdownLanguage })],
+    extensions,
   })
   let nextState = state
   const handled = command({
