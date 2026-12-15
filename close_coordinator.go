@@ -13,8 +13,11 @@ const (
 
 // CloseResponse is emitted by the frontend in reply to an app:close-requested event.
 type CloseResponse struct {
-	ID string `json:"id"`
-	OK bool   `json:"ok"`
+	ID        string `json:"id"`
+	OK        bool   `json:"ok"`
+	Cancelled bool   `json:"cancelled,omitempty"`
+	Waiting   bool   `json:"waiting,omitempty"`
+	Resuming  bool   `json:"resuming,omitempty"`
 }
 
 func parseCloseResponse(data any) (CloseResponse, bool) {
@@ -32,7 +35,16 @@ func parseCloseResponse(data any) (CloseResponse, bool) {
 		if !okID || !okBool || id == "" {
 			return CloseResponse{}, false
 		}
-		return CloseResponse{ID: id, OK: ok}, true
+		cancelled, _ := v["cancelled"].(bool)
+		waiting, _ := v["waiting"].(bool)
+		resuming, _ := v["resuming"].(bool)
+		return CloseResponse{
+			ID:        id,
+			OK:        ok,
+			Cancelled: cancelled,
+			Waiting:   waiting,
+			Resuming:  resuming,
+		}, true
 	default:
 		return CloseResponse{}, false
 	}
@@ -82,10 +94,30 @@ func (c *closeCoordinator) OnCloseResponse(resp CloseResponse) {
 		c.mu.Unlock()
 		return
 	}
-	c.pendingID = ""
 	if c.timer != nil {
 		c.timer.Stop()
 		c.timer = nil
+	}
+	if resp.Waiting {
+		// Frontend is showing an interactive confirmation dialog; pause the
+		// timeout while keeping the close request pending until the user decides.
+		c.mu.Unlock()
+		return
+	}
+	if resp.Resuming {
+		// User confirmed saving; resume the timeout so a hung save still falls
+		// back to the native timeout dialog instead of trapping the app.
+		reqID := resp.ID
+		c.timer = time.AfterFunc(c.timeout, func() {
+			c.onTimeout(reqID)
+		})
+		c.mu.Unlock()
+		return
+	}
+	c.pendingID = ""
+	if resp.Cancelled {
+		c.mu.Unlock()
+		return
 	}
 	if resp.OK {
 		c.allowClose = true

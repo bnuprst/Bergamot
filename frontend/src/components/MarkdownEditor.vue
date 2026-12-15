@@ -8,6 +8,7 @@ import { languages } from '@codemirror/language-data'
 import { oneDark } from '@codemirror/theme-one-dark'
 import { computeMinimalChange, externalSyncAnnotation } from '../editor/externalSync'
 import { livePreviewExtension } from '../editor/livePreview'
+import { liveFormattingKeymap } from '../editor/formatting'
 
 const props = defineProps<{
   modelValue: string
@@ -15,6 +16,9 @@ const props = defineProps<{
   openDocKeys?: string[]
   theme: 'dark' | 'light'
   wysiwyg: boolean
+  fontSize?: number
+  lineWrapping?: boolean
+  showLineNumbersInSource?: boolean
   readOnly?: boolean
 }>()
 
@@ -29,6 +33,9 @@ interface CachedEditorDoc {
   scrollLeft: number
   theme: 'dark' | 'light'
   wysiwyg: boolean
+  fontSize: number
+  lineWrapping: boolean
+  showLineNumbersInSource: boolean
   readOnly: boolean
 }
 
@@ -38,13 +45,14 @@ let activeKey = ''
 const cachedDocs = new Map<string, CachedEditorDoc>()
 const themeCompartment = new Compartment()
 const modeCompartment = new Compartment()
+const fontSizeCompartment = new Compartment()
+const lineWrappingCompartment = new Compartment()
 const readOnlyCompartment = new Compartment()
 let suppressExternal = false
 
 const baseTheme = EditorView.theme({
   '&': {
     height: '100%',
-    fontSize: '15px',
     backgroundColor: 'transparent',
   },
   '.cm-scroller': {
@@ -85,8 +93,35 @@ function themeExtension(mode: 'dark' | 'light') {
   return mode === 'dark' ? oneDark : []
 }
 
-function modeExtension(wysiwyg: boolean) {
-  return wysiwyg ? [livePreviewExtension(), hideGutterTheme] : []
+function modeExtension(wysiwyg: boolean, showLineNumbersInSource: boolean) {
+  if (wysiwyg) {
+    return [livePreviewExtension(), liveFormattingKeymap(), hideGutterTheme]
+  }
+  return showLineNumbersInSource ? [] : [hideGutterTheme]
+}
+
+function fontSizeExtension(fontSize: number) {
+  return EditorView.theme({
+    '&': {
+      fontSize: `${fontSize}px`,
+    },
+  })
+}
+
+function lineWrappingExtension(lineWrapping: boolean) {
+  return lineWrapping ? EditorView.lineWrapping : []
+}
+
+function effectiveFontSize(): number {
+  return props.fontSize ?? 15
+}
+
+function effectiveLineWrapping(): boolean {
+  return props.lineWrapping !== false
+}
+
+function effectiveShowLineNumbersInSource(): boolean {
+  return props.showLineNumbersInSource !== false
 }
 
 function readOnlyExtension(readOnly: boolean) {
@@ -99,10 +134,11 @@ function createEditorState(doc: string): EditorState {
     extensions: [
       basicSetup,
       markdown({ base: markdownLanguage, codeLanguages: languages }),
-      EditorView.lineWrapping,
       baseTheme,
+      fontSizeCompartment.of(fontSizeExtension(effectiveFontSize())),
+      lineWrappingCompartment.of(lineWrappingExtension(effectiveLineWrapping())),
       themeCompartment.of(themeExtension(props.theme)),
-      modeCompartment.of(modeExtension(props.wysiwyg)),
+      modeCompartment.of(modeExtension(props.wysiwyg, effectiveShowLineNumbersInSource())),
       readOnlyCompartment.of(readOnlyExtension(props.readOnly === true)),
       keymap.of([
         {
@@ -135,6 +171,9 @@ function saveCurrentDocToCache() {
     scrollLeft: view.scrollDOM.scrollLeft,
     theme: props.theme,
     wysiwyg: props.wysiwyg,
+    fontSize: effectiveFontSize(),
+    lineWrapping: effectiveLineWrapping(),
+    showLineNumbersInSource: effectiveShowLineNumbersInSource(),
     readOnly: props.readOnly === true,
   })
 }
@@ -195,8 +234,23 @@ function switchDocument(nextKey: string, nextContent: string) {
     if (cached.theme !== props.theme) {
       effects.push(themeCompartment.reconfigure(themeExtension(props.theme)))
     }
-    if (cached.wysiwyg !== props.wysiwyg) {
-      effects.push(modeCompartment.reconfigure(modeExtension(props.wysiwyg)))
+    if (
+      cached.wysiwyg !== props.wysiwyg ||
+      cached.showLineNumbersInSource !== effectiveShowLineNumbersInSource()
+    ) {
+      effects.push(
+        modeCompartment.reconfigure(
+          modeExtension(props.wysiwyg, effectiveShowLineNumbersInSource())
+        )
+      )
+    }
+    if (cached.fontSize !== effectiveFontSize()) {
+      effects.push(fontSizeCompartment.reconfigure(fontSizeExtension(effectiveFontSize())))
+    }
+    if (cached.lineWrapping !== effectiveLineWrapping()) {
+      effects.push(
+        lineWrappingCompartment.reconfigure(lineWrappingExtension(effectiveLineWrapping()))
+      )
     }
     if (cached.readOnly !== (props.readOnly === true)) {
       effects.push(readOnlyCompartment.reconfigure(readOnlyExtension(props.readOnly === true)))
@@ -262,11 +316,31 @@ watch(
 )
 
 watch(
-  () => props.wysiwyg,
-  (next) => {
+  () => [props.wysiwyg, effectiveShowLineNumbersInSource()] as const,
+  ([nextWysiwyg, nextShowLineNumbers]) => {
     if (!view) return
     view.dispatch({
-      effects: modeCompartment.reconfigure(modeExtension(next)),
+      effects: modeCompartment.reconfigure(modeExtension(nextWysiwyg, nextShowLineNumbers)),
+    })
+  }
+)
+
+watch(
+  () => effectiveFontSize(),
+  (nextSize) => {
+    if (!view) return
+    view.dispatch({
+      effects: fontSizeCompartment.reconfigure(fontSizeExtension(nextSize)),
+    })
+  }
+)
+
+watch(
+  () => effectiveLineWrapping(),
+  (nextWrap) => {
+    if (!view) return
+    view.dispatch({
+      effects: lineWrappingCompartment.reconfigure(lineWrappingExtension(nextWrap)),
     })
   }
 )

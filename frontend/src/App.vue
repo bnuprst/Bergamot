@@ -12,9 +12,11 @@ import type {
 import FileTreeItem from './components/FileTreeItem.vue'
 import MarkdownEditor from './components/MarkdownEditor.vue'
 import ExportDialog from './components/ExportDialog.vue'
+import SettingsDialog from './components/SettingsDialog.vue'
 import DocumentTabs from './components/DocumentTabs.vue'
 import type { ExportDestination, ExportFormat } from './exportOptions'
 import type { SaveState } from './noteLifecycle'
+import { SettingsStore, type AppSettings } from './settings'
 import { TabManager, type TabItem } from './tabManager'
 import { isPathInsideWorkspace, pathKey, relativeFromWorkspace, samePath } from './pathUtils'
 import { TreeStateStore } from './treeState'
@@ -59,10 +61,56 @@ const isShuttingDown = ref(false)
 const statusError = ref('')
 const statusNotice = ref('')
 const exportDialogOpen = ref(false)
+const settingsDialogOpen = ref(false)
 const exportTarget = ref<{ path: string; name: string; content: string } | null>(null)
 const isExporting = ref(false)
 const exportError = ref('')
 let statusNoticeTimer: ReturnType<typeof setTimeout> | null = null
+
+type UnsavedChoice = 'save' | 'discard' | 'cancel'
+
+interface UnsavedDialogConfig {
+  fileNames: string[]
+}
+
+const unsavedDialogRef = ref<HTMLDialogElement | null>(null)
+const unsavedSaveBtnRef = ref<HTMLButtonElement | null>(null)
+const unsavedDialogState = ref<UnsavedDialogConfig | null>(null)
+let unsavedDialogResolve: ((choice: UnsavedChoice) => void) | null = null
+
+function closeUnsavedDialog(choice: UnsavedChoice) {
+  const resolver = unsavedDialogResolve
+  unsavedDialogResolve = null
+  if (unsavedDialogRef.value?.open) {
+    unsavedDialogRef.value.close()
+  }
+  unsavedDialogState.value = null
+  resolver?.(choice)
+}
+
+function promptUnsavedChanges(dirtyTabs: TabItem[]): Promise<UnsavedChoice> {
+  if (unsavedDialogResolve) {
+    closeUnsavedDialog('cancel')
+  }
+  unsavedDialogState.value = {
+    fileNames: dirtyTabs.map((t) => t.note.name),
+  }
+  return new Promise<UnsavedChoice>((resolve) => {
+    unsavedDialogResolve = resolve
+    void nextTick(() => {
+      if (unsavedDialogRef.value && !unsavedDialogRef.value.open) {
+        unsavedDialogRef.value.showModal()
+      }
+      unsavedSaveBtnRef.value?.focus()
+    })
+  })
+}
+
+function onUnsavedBackdropClick(e: MouseEvent) {
+  if (e.target === unsavedDialogRef.value) {
+    closeUnsavedDialog('cancel')
+  }
+}
 
 interface ModalConfig {
   mode: 'prompt' | 'confirm'
@@ -162,10 +210,12 @@ function onModalBackdropClick(e: MouseEvent) {
   }
 }
 
-const theme = ref<'dark' | 'light'>(
-  (localStorage.getItem('bergamot-theme') as 'dark' | 'light') || 'dark'
+const settingsStore = new SettingsStore(
+  typeof localStorage !== 'undefined' ? localStorage : null
 )
-const wysiwyg = ref(localStorage.getItem('bergamot-wysiwyg') !== 'false')
+const settings = ref<AppSettings>(settingsStore.getSnapshot())
+const theme = computed<'dark' | 'light'>(() => settings.value.theme)
+const wysiwyg = computed<boolean>(() => settings.value.defaultMode === 'live')
 
 const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1180)
 const sidebarWidth = ref(parseStoredSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)))
@@ -254,6 +304,7 @@ let unsubWorkspace: (() => void) | null = null
 let unsubCloseRequested: (() => void) | null = null
 let unsubCloseCancelled: (() => void) | null = null
 let unsubDiscardClose: (() => void) | null = null
+let unsubSettings: (() => void) | null = null
 let activeCloseRequestId = ''
 
 const tabManager = new TabManager({
@@ -294,6 +345,8 @@ const tabManager = new TabManager({
   onClearError: () => {
     statusError.value = ''
   },
+  autosaveEnabled: settings.value.autosave,
+  autosaveDelayMs: settings.value.autosaveDelayMs,
   storage: typeof localStorage !== 'undefined' ? localStorage : null,
 })
 
@@ -361,17 +414,26 @@ function toggleDirCollapse(wsPath: string, dirPath: string) {
 
 function applyTheme(mode: 'dark' | 'light') {
   document.documentElement.dataset.theme = mode
-  localStorage.setItem('bergamot-theme', mode)
+}
+
+function updateSettings(patch: Partial<AppSettings>) {
+  settingsStore.update(patch)
+}
+
+function resetSettings() {
+  settingsStore.reset()
 }
 
 function toggleWysiwyg() {
-  wysiwyg.value = !wysiwyg.value
-  localStorage.setItem('bergamot-wysiwyg', String(wysiwyg.value))
+  settingsStore.update({
+    defaultMode: settings.value.defaultMode === 'live' ? 'source' : 'live',
+  })
 }
 
 function toggleTheme() {
-  theme.value = theme.value === 'dark' ? 'light' : 'dark'
-  applyTheme(theme.value)
+  settingsStore.update({
+    theme: settings.value.theme === 'dark' ? 'light' : 'dark',
+  })
 }
 
 function findNodeInTree(nodes: FileNode[] | null | undefined, targetPath: string): FileNode | null {
@@ -462,6 +524,23 @@ async function pickWorkspace() {
   }
 }
 
+async function closeScopeWithPrompt(
+  matches: (notePath: string) => boolean,
+  performClose: () => Promise<void>
+): Promise<boolean> {
+  if (!settings.value.autosave) {
+    const dirtyTabs = tabManager.getDirtyTabs(matches)
+    if (dirtyTabs.length > 0) {
+      const choice = await promptUnsavedChanges(dirtyTabs)
+      if (choice === 'cancel') return false
+      if (choice === 'discard') {
+        return tabManager.closeScope(matches, performClose, { discard: true })
+      }
+    }
+  }
+  return tabManager.closeScope(matches, performClose)
+}
+
 async function removeWorkspace(wsPath: string) {
   const matchesClosingWorkspace = (notePath: string) => {
     if (!isPathInsideWorkspace(wsPath, notePath)) return false
@@ -472,7 +551,7 @@ async function removeWorkspace(wsPath: string) {
   }
 
   statusError.value = ''
-  await tabManager.closeScope(matchesClosingWorkspace, async () => {
+  await closeScopeWithPrompt(matchesClosingWorkspace, async () => {
     await Workspace.RemoveWorkspace(wsPath)
     workspaces.value = workspaces.value.filter((ws) => !samePath(ws.path, wsPath))
     treeState.removeWorkspace(wsPath)
@@ -494,7 +573,7 @@ async function pickFiles() {
 
 async function closeStandaloneFile(filePath: string) {
   statusError.value = ''
-  await tabManager.closeScope(
+  await closeScopeWithPrompt(
     (notePath) => samePath(notePath, filePath),
     async () => {
       await Workspace.CloseStandaloneFile(filePath)
@@ -512,6 +591,18 @@ function activateTab(tabId: string) {
 }
 
 async function closeTab(tabId: string) {
+  if (!settings.value.autosave) {
+    const target = tabs.value.find((t) => t.id === tabId)
+    if (target && (target.isDirty || target.externalConflict || tabManager.hasPendingSave(tabId))) {
+      tabManager.activateTab(tabId)
+      const choice = await promptUnsavedChanges([target])
+      if (choice === 'cancel') return
+      if (choice === 'discard') {
+        await tabManager.closeTab(tabId, { discard: true })
+        return
+      }
+    }
+  }
   await tabManager.closeTab(tabId)
 }
 
@@ -660,7 +751,7 @@ async function handleExport(payload: {
     const openTab = tabManager.findTabByPath(sourcePath)
     if (openTab) {
       snapshotContent = openTab.editorContent
-      if (tabManager.hasPendingSave(openTab.id)) {
+      if (settings.value.autosave && tabManager.hasPendingSave(openTab.id)) {
         await tabManager.flushSave(openTab.id)
       }
       const updatedTab = tabManager.findTabByPath(sourcePath)
@@ -712,9 +803,18 @@ async function handleExport(payload: {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (modalState.value || exportDialogOpen.value) return
+  if (e.defaultPrevented) return
+  if (modalState.value || exportDialogOpen.value || settingsDialogOpen.value || unsavedDialogState.value) {
+    return
+  }
   const key = e.key.toLowerCase()
   const mod = e.ctrlKey || e.metaKey
+
+  if (mod && !e.altKey && !e.shiftKey && e.key === ',') {
+    e.preventDefault()
+    settingsDialogOpen.value = true
+    return
+  }
 
   if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
     if (tabs.value.length > 1) {
@@ -737,15 +837,15 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return
   }
 
-  if (mod && !e.altKey && key === 'w') {
+  if (mod && !e.altKey && !e.shiftKey && key === 'w') {
     if (activeTabId.value) {
       e.preventDefault()
-      void tabManager.closeActiveTab()
+      void closeTab(activeTabId.value)
     }
     return
   }
 
-  if (mod && !e.altKey && key === 's') {
+  if (mod && !e.altKey && !e.shiftKey && key === 's') {
     if (activeTabId.value) {
       e.preventDefault()
       void flushSave()
@@ -753,20 +853,20 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return
   }
 
-  if (mod && (key === 'k' || key === 'p')) {
+  if (mod && !e.altKey && !e.shiftKey && (key === 'k' || key === 'p')) {
     e.preventDefault()
     searchInputRef.value?.focus()
     searchInputRef.value?.select()
   }
-  if (mod && key === 'n') {
+  if (mod && !e.altKey && !e.shiftKey && key === 'n') {
     e.preventDefault()
     void createNote('')
   }
-  if (mod && key === 'o') {
+  if (mod && !e.altKey && !e.shiftKey && key === 'o') {
     e.preventDefault()
     void pickFiles()
   }
-  if (mod && key === 'e' && activeNote.value) {
+  if (mod && !e.altKey && !e.shiftKey && key === 'e' && activeNote.value) {
     e.preventDefault()
     openExportDialog()
   }
@@ -784,13 +884,21 @@ watch([searchQuery, activeTag], () => {
 })
 
 function onBeforeUnload() {
-  if (tabManager.hasPendingSave()) {
+  if (settings.value.autosave && tabManager.hasPendingSave()) {
     void tabManager.flushAllSaves()
   }
 }
 
 onMounted(async () => {
   applyTheme(theme.value)
+  unsubSettings = settingsStore.subscribe((next) => {
+    settings.value = next
+    applyTheme(next.theme)
+    tabManager.setAutosaveConfig({
+      enabled: next.autosave,
+      delayMs: next.autosaveDelayMs,
+    })
+  })
   window.addEventListener('keydown', onGlobalKeydown)
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('resize', onWindowResize)
@@ -805,6 +913,45 @@ onMounted(async () => {
   unsubCloseRequested = Events.On('app:close-requested', async (ev) => {
     const id = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
     activeCloseRequestId = id
+
+    if (!settings.value.autosave) {
+      const dirtyTabs = tabManager.getDirtyTabs()
+      if (dirtyTabs.length === 0) {
+        await Events.Emit('app:close-response', { id, ok: true })
+        return
+      }
+      isShuttingDown.value = true
+      await Events.Emit('app:close-response', { id, ok: false, waiting: true })
+      const choice = await promptUnsavedChanges(dirtyTabs)
+      if (choice === 'cancel') {
+        if (activeCloseRequestId === id) {
+          activeCloseRequestId = ''
+          isShuttingDown.value = false
+        }
+        await Events.Emit('app:close-response', { id, ok: false, cancelled: true })
+        return
+      }
+      if (choice === 'discard') {
+        tabManager.setDiscardOnClose(true)
+        await Events.Emit('app:close-response', { id, ok: true })
+        return
+      }
+      // choice === 'save': resume Go's close timeout before flushing saves
+      await Events.Emit('app:close-response', { id, ok: false, resuming: true })
+      let ok = false
+      try {
+        ok = await tabManager.flushAllSaves()
+      } catch {
+        ok = false
+      }
+      if (activeCloseRequestId === id && !ok) {
+        activeCloseRequestId = ''
+        isShuttingDown.value = false
+      }
+      await Events.Emit('app:close-response', { id, ok })
+      return
+    }
+
     isShuttingDown.value = true
     let ok = false
     try {
@@ -845,6 +992,7 @@ onBeforeUnmount(() => {
   unsubCloseRequested?.()
   unsubCloseCancelled?.()
   unsubDiscardClose?.()
+  unsubSettings?.()
 })
 </script>
 
@@ -1087,6 +1235,14 @@ onBeforeUnmount(() => {
             {{ saveState === 'saved' ? 'Saved' : saveState === 'saving' ? 'Saving…' : 'Unsaved' }}
           </span>
           <button
+            v-if="activeNote && saveState === 'dirty'"
+            class="save-btn"
+            title="Save note (Ctrl+S)"
+            @click="flushSave"
+          >
+            Save
+          </button>
+          <button
             v-if="activeNote"
             class="icon-btn"
             title="Export note (Ctrl+E)"
@@ -1109,6 +1265,17 @@ onBeforeUnmount(() => {
           </button>
           <button class="icon-btn" title="Toggle theme" @click="toggleTheme">
             {{ theme === 'dark' ? '☀' : '☾' }}
+          </button>
+          <button
+            class="icon-btn"
+            title="Settings (Ctrl+,)"
+            aria-label="Settings"
+            @click="settingsDialogOpen = true"
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.25" />
+              <path d="M13.2 9.8a1.1 1.1 0 0 0 .22 1.21l.04.04a1.33 1.33 0 1 1-1.88 1.88l-.04-.04a1.1 1.1 0 0 0-1.21-.22 1.1 1.1 0 0 0-.67 1.01v.12a1.33 1.33 0 1 1-2.66 0v-.06a1.1 1.1 0 0 0-.72-1.01 1.1 1.1 0 0 0-1.21.22l-.04.04a1.33 1.33 0 1 1-1.88-1.88l.04-.04a1.1 1.1 0 0 0 .22-1.21 1.1 1.1 0 0 0-1.01-.67h-.12a1.33 1.33 0 1 1 0-2.66h.06a1.1 1.1 0 0 0 1.01-.72 1.1 1.1 0 0 0-.22-1.21l-.04-.04a1.33 1.33 0 1 1 1.88-1.88l.04.04a1.1 1.1 0 0 0 1.21.22h.05a1.1 1.1 0 0 0 .67-1.01v-.12a1.33 1.33 0 1 1 2.66 0v.06a1.1 1.1 0 0 0 .67 1.01 1.1 1.1 0 0 0 1.21-.22l.04-.04a1.33 1.33 0 1 1 1.88 1.88l-.04.04a1.1 1.1 0 0 0-.22 1.21v.05a1.1 1.1 0 0 0 1.01.67h.12a1.33 1.33 0 1 1 0 2.66h-.06a1.1 1.1 0 0 0-1.01.67Z" />
+            </svg>
           </button>
         </div>
       </header>
@@ -1173,6 +1340,9 @@ onBeforeUnmount(() => {
         :open-doc-keys="retainedTabIds"
         :theme="theme"
         :wysiwyg="wysiwyg"
+        :font-size="settings.fontSize"
+        :line-wrapping="settings.lineWrapping"
+        :show-line-numbers-in-source="settings.showLineNumbersInSource"
         :read-only="isShuttingDown"
         @update:model-value="onEditorChange"
         @save="flushSave"
@@ -1245,6 +1415,68 @@ onBeforeUnmount(() => {
       @clear-error="exportError = ''"
       @export="handleExport"
     />
+
+    <SettingsDialog
+      :open="settingsDialogOpen"
+      :settings="settings"
+      @close="settingsDialogOpen = false"
+      @update="updateSettings"
+      @reset="resetSettings"
+    />
+
+    <dialog
+      ref="unsavedDialogRef"
+      class="app-modal unsaved-modal"
+      @cancel.prevent="closeUnsavedDialog('cancel')"
+      @click="onUnsavedBackdropClick"
+    >
+      <div v-if="unsavedDialogState" class="modal-card">
+        <h2 class="modal-title">Unsaved changes</h2>
+        <p v-if="unsavedDialogState.fileNames.length === 1" class="modal-message">
+          "{{ unsavedDialogState.fileNames[0] }}" has unsaved changes. Do you want to save them before closing?
+        </p>
+        <template v-else>
+          <p class="modal-message">
+            {{ unsavedDialogState.fileNames.length }} notes have unsaved changes. Do you want to save them before closing?
+          </p>
+          <ul class="unsaved-list">
+            <li v-for="name in unsavedDialogState.fileNames.slice(0, 5)" :key="name">
+              {{ name }}
+            </li>
+            <li v-if="unsavedDialogState.fileNames.length > 5" class="unsaved-more">
+              +{{ unsavedDialogState.fileNames.length - 5 }} more
+            </li>
+          </ul>
+        </template>
+        <div class="modal-actions unsaved-actions">
+          <button
+            type="button"
+            class="secondary-btn"
+            @click="closeUnsavedDialog('discard')"
+          >
+            {{ unsavedDialogState.fileNames.length === 1 ? "Don't save" : 'Discard all' }}
+          </button>
+          <div class="unsaved-actions-right">
+            <button
+              type="button"
+              class="secondary-btn"
+              @click="closeUnsavedDialog('cancel')"
+            >
+              Cancel
+            </button>
+            <button
+              ref="unsavedSaveBtnRef"
+              type="button"
+              class="primary-btn"
+              autofocus
+              @click="closeUnsavedDialog('save')"
+            >
+              {{ unsavedDialogState.fileNames.length === 1 ? 'Save' : 'Save all' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </dialog>
   </div>
 </template>
 
@@ -1679,6 +1911,19 @@ onBeforeUnmount(() => {
   color: var(--accent);
 }
 
+.save-btn {
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--accent);
+  color: #09090b;
+}
+
+.save-btn:hover {
+  filter: brightness(1.08);
+}
+
 .mode-btn {
   padding: 3px 9px;
   border-radius: 6px;
@@ -1932,5 +2177,34 @@ onBeforeUnmount(() => {
 
 .danger-btn:hover {
   filter: brightness(1.08);
+}
+
+.unsaved-modal {
+  width: min(420px, calc(100vw - 32px));
+}
+
+.unsaved-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.unsaved-more {
+  list-style: none;
+  margin-left: -18px;
+  color: var(--text-faint);
+}
+
+.unsaved-actions {
+  justify-content: space-between;
+}
+
+.unsaved-actions-right {
+  display: flex;
+  gap: 8px;
 }
 </style>

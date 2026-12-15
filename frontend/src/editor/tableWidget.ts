@@ -3,6 +3,14 @@ import { Decoration, type DecorationSet, EditorView, WidgetType } from '@codemir
 import { syntaxTree } from '@codemirror/language'
 import { computeTableColumnLayout } from './tableLayout.ts'
 import {
+  applyInlineFormattingToText,
+  insertLink,
+  toggleBold,
+  toggleInlineCode,
+  toggleItalic,
+  toggleStrikethrough,
+} from './formatting.ts'
+import {
   buildCellAndAppendRowChanges,
   buildCellChange,
   buildDeleteColumnChange,
@@ -441,6 +449,37 @@ export class TableWidget extends WidgetType {
       }
 
       const onKeyDown = (e: KeyboardEvent) => {
+        const mod = e.ctrlKey || e.metaKey
+        if (mod && !e.altKey) {
+          const key = e.key.toLowerCase()
+          const formatCmd =
+            !e.shiftKey && key === 'b'
+              ? toggleBold
+              : !e.shiftKey && key === 'i'
+                ? toggleItalic
+                : e.shiftKey && key === 'x'
+                  ? toggleStrikethrough
+                  : !e.shiftKey && (e.key === '`' || e.code === 'Backquote')
+                    ? toggleInlineCode
+                    : e.shiftKey && key === 'k'
+                      ? insertLink
+                      : null
+          if (formatCmd) {
+            e.preventDefault()
+            e.stopPropagation()
+            const start = input.selectionStart ?? 0
+            const end = input.selectionEnd ?? start
+            const formatted = applyInlineFormattingToText(input.value, start, end, formatCmd)
+            if (formatted) {
+              input.value = formatted.text
+              input.setSelectionRange(formatted.selectionStart, formatted.selectionEnd)
+              resizeInput()
+              syncCurrentValue()
+              controller.positionControls()
+            }
+            return
+          }
+        }
         if (e.key === 'Escape') {
           e.preventDefault()
           e.stopPropagation()

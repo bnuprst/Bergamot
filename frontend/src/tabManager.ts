@@ -51,6 +51,7 @@ export interface TabManagerApi {
   onStateChange?: (state: TabManagerState) => void
   onError?: (message: string) => void
   onClearError?: () => void
+  autosaveEnabled?: boolean
   autosaveDelayMs?: number
   storage?: StorageLike | null
 }
@@ -159,6 +160,7 @@ export class TabManager {
       },
       onError: api.onError,
       onClearError: api.onClearError,
+      autosaveEnabled: api.autosaveEnabled,
       autosaveDelayMs: api.autosaveDelayMs,
     })
   }
@@ -396,9 +398,24 @@ export class TabManager {
     return this.activateTab(this.tabOrder[idx])
   }
 
-  async closeTab(tabId: string): Promise<boolean> {
+  getAutosaveConfig(): { enabled: boolean; delayMs: number } {
+    return this.lifecycle.getAutosaveConfig()
+  }
+
+  setAutosaveConfig(config: { enabled?: boolean; delayMs?: number }) {
+    this.lifecycle.setAutosaveConfig(config)
+  }
+
+  getDirtyTabs(matches?: (path: string) => boolean): TabItem[] {
+    return this.getState().tabs.filter((tab) => {
+      if (matches && !matches(tab.note.path)) return false
+      return tab.isDirty || tab.externalConflict || this.lifecycle.hasPendingSave(tab.id)
+    })
+  }
+
+  async closeTab(tabId: string, options?: { discard?: boolean }): Promise<boolean> {
     if (!this.sessions.has(tabId)) return true
-    const closed = await this.lifecycle.closeDocument(tabId)
+    const closed = await this.lifecycle.closeDocument(tabId, options)
     if (!closed) {
       // Bring the tab to front so the user can see the save error or conflict banner
       this.activateTab(tabId)
@@ -407,9 +424,9 @@ export class TabManager {
     return true
   }
 
-  async closeActiveTab(): Promise<boolean> {
+  async closeActiveTab(options?: { discard?: boolean }): Promise<boolean> {
     if (!this.activeTabId) return true
-    return this.closeTab(this.activeTabId)
+    return this.closeTab(this.activeTabId, options)
   }
 
   onEditorChange(next: string, tabId?: string) {
@@ -492,9 +509,10 @@ export class TabManager {
 
   async closeScope(
     matches: (path: string) => boolean,
-    performClose: () => Promise<void>
+    performClose: () => Promise<void>,
+    options?: { discard?: boolean }
   ): Promise<boolean> {
-    const ok = await this.lifecycle.closeScope(matches, performClose)
+    const ok = await this.lifecycle.closeScope(matches, performClose, options)
     if (ok) {
       this.persistSession()
     } else {

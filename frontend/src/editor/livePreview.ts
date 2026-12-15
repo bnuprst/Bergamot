@@ -8,6 +8,7 @@ import {
   WidgetType,
 } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
+import type { Tree } from '@lezer/common'
 import { tablePreviewField, tablePreviewTheme } from './tableWidget.ts'
 
 class CheckboxWidget extends WidgetType {
@@ -138,7 +139,8 @@ const inlineTagRe = /(?:^|[\s(])(#[A-Za-z][A-Za-z0-9_/-]{0,48})/g
 
 export function buildLivePreviewDecorations(
   state: EditorState,
-  ranges: readonly { from: number; to: number }[]
+  ranges: readonly { from: number; to: number }[],
+  tree: Tree = syntaxTree(state)
 ): DecorationSet {
   const decos: PendingDeco[] = []
   const fencedRanges: Array<{ from: number; to: number }> = []
@@ -153,7 +155,7 @@ export function buildLivePreviewDecorations(
   }
 
   for (const { from, to } of ranges) {
-    syntaxTree(state).iterate({
+    tree.iterate({
       from,
       to,
       enter(node) {

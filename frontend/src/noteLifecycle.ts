@@ -54,6 +54,7 @@ export interface NoteLifecycleApi {
   onStateChange?: (state: NoteLifecycleState) => void
   onError?: (message: string) => void
   onClearError?: () => void
+  autosaveEnabled?: boolean
   autosaveDelayMs?: number
 }
 
@@ -806,8 +807,10 @@ export class NoteLifecycleController {
 
   async closeScope(
     matches: (path: string) => boolean,
-    performClose: () => Promise<void>
+    performClose: () => Promise<void>,
+    options?: { discard?: boolean }
   ): Promise<boolean> {
+    const discard = options?.discard === true
     this.closingMatchers.add(matches)
     for (const p of this.openRequests.values()) {
       if (matches(p)) {
@@ -945,6 +948,7 @@ export interface MultiNoteLifecycleApi {
   onSessionsRestored?: (ids: string[], opId: number) => void
   onError?: (message: string) => void
   onClearError?: () => void
+  autosaveEnabled?: boolean
   autosaveDelayMs?: number
 }
 
@@ -982,7 +986,8 @@ function toSessionState(s: DocumentSessionInternal): DocumentSessionState {
 
 export class MultiNoteLifecycleController {
   private readonly api: MultiNoteLifecycleApi
-  private readonly autosaveDelayMs: number
+  private autosaveEnabled: boolean
+  private autosaveDelayMs: number
 
   private readonly sessions = new Map<string, DocumentSessionInternal>()
   private nextSessionSeq = 0
@@ -1003,7 +1008,69 @@ export class MultiNoteLifecycleController {
 
   constructor(api: MultiNoteLifecycleApi) {
     this.api = api
+    this.autosaveEnabled = api.autosaveEnabled !== false
     this.autosaveDelayMs = api.autosaveDelayMs ?? 500
+  }
+
+  getAutosaveConfig(): { enabled: boolean; delayMs: number } {
+    return {
+      enabled: this.autosaveEnabled,
+      delayMs: this.autosaveDelayMs,
+    }
+  }
+
+  setAutosaveConfig(config: { enabled?: boolean; delayMs?: number }) {
+    const prevEnabled = this.autosaveEnabled
+    const prevDelay = this.autosaveDelayMs
+    if (typeof config.enabled === 'boolean') {
+      this.autosaveEnabled = config.enabled
+    }
+    if (typeof config.delayMs === 'number' && Number.isFinite(config.delayMs) && config.delayMs >= 0) {
+      this.autosaveDelayMs = config.delayMs
+    }
+
+    if (!this.autosaveEnabled) {
+      // Cancel pending timers while letting already-running saves finish safely
+      for (const session of this.sessions.values()) {
+        this.clearSaveTimer(session)
+      }
+      return
+    }
+
+    if (!prevEnabled) {
+      // Enabling autosave: schedule saves for any currently dirty sessions
+      for (const session of this.sessions.values()) {
+        if (session.docRevision !== session.savedRevision && session.inFlightSave === null) {
+          this.scheduleAutosave(session)
+        }
+      }
+    } else if (prevDelay !== this.autosaveDelayMs) {
+      // Delay changed while enabled: reschedule active timers
+      for (const session of this.sessions.values()) {
+        if (session.saveTimer !== null) {
+          this.scheduleAutosave(session)
+        }
+      }
+    }
+  }
+
+  private scheduleAutosave(session: DocumentSessionInternal) {
+    this.clearSaveTimer(session)
+    if (
+      !this.autosaveEnabled ||
+      this.discardOnClose ||
+      session.externalConflict ||
+      this.isDeleting(session.note.path) ||
+      this.isRenaming(session.note.path)
+    ) {
+      return
+    }
+    const id = session.id
+    session.saveTimer = setTimeout(() => {
+      session.saveTimer = null
+      if (!this.autosaveEnabled) return
+      void this.flushSave(id, { automatic: true })
+    }, this.autosaveDelayMs)
   }
 
   private emitSessions() {
@@ -1216,7 +1283,7 @@ export class MultiNoteLifecycleController {
     if (!session) return true
 
     if (!options?.discard && this.hasPendingSave(id)) {
-      const saved = await this.flushSave(id)
+      const saved = await this.flushSave(id, { flushUntilClean: true })
       if (!saved) {
         return false
       }
@@ -1226,7 +1293,7 @@ export class MultiNoteLifecycleController {
     if (!current) return true
     if (!options?.discard && this.hasPendingSave(id)) {
       // User edited again while flush was in flight; flush once more before closing
-      const savedAgain = await this.flushSave(id)
+      const savedAgain = await this.flushSave(id, { flushUntilClean: true })
       if (!savedAgain) {
         return false
       }
@@ -1245,16 +1312,23 @@ export class MultiNoteLifecycleController {
   private async runSerializedSave(
     session: DocumentSessionInternal,
     forceOverwrite: boolean,
-    createOnly: boolean
+    createOnly: boolean,
+    isAutomatic = false,
+    manualSnapshot: { revision: number; content: string } | null = null
   ): Promise<boolean> {
     let allowForceOverwrite = forceOverwrite
     let useCreateOnly = createOnly
 
     while (
       this.sessions.get(session.id) === session &&
-      (session.docRevision !== session.savedRevision ||
+      ((manualSnapshot !== null
+        ? session.savedRevision < manualSnapshot.revision
+        : session.docRevision !== session.savedRevision) ||
         ((allowForceOverwrite || useCreateOnly) && session.externalConflict))
     ) {
+      if (isAutomatic && !this.autosaveEnabled) {
+        return true
+      }
       if (this.discardOnClose) return true
       if (this.isDeleting(session.note.path)) return true
       if (session.externalConflict && !allowForceOverwrite && !useCreateOnly) return false
@@ -1264,8 +1338,8 @@ export class MultiNoteLifecycleController {
       }
 
       const targetPath = session.note.path
-      const targetRev = session.docRevision
-      const content = session.editorContent
+      const targetRev = manualSnapshot !== null ? manualSnapshot.revision : session.docRevision
+      const content = manualSnapshot !== null ? manualSnapshot.content : session.editorContent
       const useForce = allowForceOverwrite
       const createExclusive = useCreateOnly
       const expectedHash =
@@ -1359,16 +1433,31 @@ export class MultiNoteLifecycleController {
 
   async flushSave(
     id: string,
-    options?: { forceOverwrite?: boolean; createOnly?: boolean }
+    options?: {
+      forceOverwrite?: boolean
+      createOnly?: boolean
+      automatic?: boolean
+      flushUntilClean?: boolean
+    }
   ): Promise<boolean> {
     const session = this.sessions.get(id)
     if (!session) return true
 
     const forceOverwrite = options?.forceOverwrite === true
     const createOnly = options?.createOnly === true
+    const isAutomatic = options?.automatic === true
+    const flushUntilClean = options?.flushUntilClean === true
     const allowConflictResolution = forceOverwrite || createOnly
+    // In manual-save mode, explicit saves (e.g. Ctrl+S) capture the exact
+    // revision and content at request time so later edits typed while awaiting
+    // pending operations or during the write are never implicitly saved.
+    const manualSnapshot =
+      !isAutomatic && !flushUntilClean && !this.autosaveEnabled
+        ? { revision: session.docRevision, content: session.editorContent }
+        : null
     this.clearSaveTimer(session)
     if (this.discardOnClose) return true
+    if (isAutomatic && !this.autosaveEnabled) return true
     if (session.externalConflict && !allowConflictResolution) return false
 
     if (this.inFlightDelete) {
@@ -1380,28 +1469,51 @@ export class MultiNoteLifecycleController {
 
     const current = this.sessions.get(id)
     if (!current || this.isDeleting(current.note.path)) return true
+    if (isAutomatic && !this.autosaveEnabled) return true
     if (current.externalConflict && !allowConflictResolution) return false
 
-    if (current.inFlightSave) {
+    while (current.inFlightSave) {
       const prevOk = await current.inFlightSave
+      if (isAutomatic && !this.autosaveEnabled) return true
       if (!prevOk && !allowConflictResolution) return false
       if (current.externalConflict && !allowConflictResolution) return false
       if (
         this.sessions.get(id) !== current ||
         this.isDeleting(current.note.path) ||
-        (current.docRevision === current.savedRevision && !current.externalConflict)
+        ((manualSnapshot !== null
+          ? current.savedRevision >= manualSnapshot.revision
+          : current.docRevision === current.savedRevision) &&
+          !current.externalConflict)
       ) {
         return true
       }
     }
 
-    const run = this.runSerializedSave(current, forceOverwrite, createOnly)
+    if (isAutomatic && !this.autosaveEnabled) return true
+    const run = this.runSerializedSave(
+      current,
+      forceOverwrite,
+      createOnly,
+      isAutomatic,
+      manualSnapshot
+    )
     current.inFlightSave = run
+    let saveOk = false
     try {
-      return await run
+      saveOk = await run
+      return saveOk
     } finally {
       if (current.inFlightSave === run) {
         current.inFlightSave = null
+        if (
+          saveOk &&
+          this.autosaveEnabled &&
+          this.sessions.get(id) === current &&
+          current.docRevision !== current.savedRevision &&
+          !current.saveTimer
+        ) {
+          this.scheduleAutosave(current)
+        }
         if (current.pendingExternalCheckAfterSave) {
           current.pendingExternalCheckAfterSave = false
           void this.reloadFromDisk(id)
@@ -1429,7 +1541,7 @@ export class MultiNoteLifecycleController {
         return !anyFailed
       }
       for (const id of pendingIds) {
-        const ok = await this.flushSave(id)
+        const ok = await this.flushSave(id, { flushUntilClean: true })
         if (!ok) {
           anyFailed = true
           failedIds.add(id)
@@ -1581,17 +1693,7 @@ export class MultiNoteLifecycleController {
             session.externalConflict = false
             session.externalDeleted = false
             this.emitSessions()
-            if (
-              !this.discardOnClose &&
-              !this.isDeleting(session.note.path) &&
-              !this.isRenaming(session.note.path)
-            ) {
-              this.clearSaveTimer(session)
-              session.saveTimer = setTimeout(() => {
-                session.saveTimer = null
-                void this.flushSave(id)
-              }, this.autosaveDelayMs)
-            }
+            this.scheduleAutosave(session)
           }
           return 'unchanged'
         }
@@ -1659,21 +1761,7 @@ export class MultiNoteLifecycleController {
     session.docRevision++
     session.saveState = 'dirty'
     this.emitSessions()
-    this.clearSaveTimer(session)
-
-    if (
-      this.discardOnClose ||
-      session.externalConflict ||
-      this.isDeleting(session.note.path) ||
-      this.isRenaming(session.note.path)
-    ) {
-      return
-    }
-
-    session.saveTimer = setTimeout(() => {
-      session.saveTimer = null
-      void this.flushSave(id)
-    }, this.autosaveDelayMs)
+    this.scheduleAutosave(session)
   }
 
   async renameNote(relPath: string, nextName: string): Promise<boolean> {
@@ -1682,9 +1770,13 @@ export class MultiNoteLifecycleController {
     if (!trimmed) return false
 
     const targetSession = this.findInternalByPath(relPath)
-    if (targetSession && this.hasPendingSave(targetSession.id)) {
-      const saved = await this.flushSave(targetSession.id)
-      if (!saved) return false
+    if (targetSession) {
+      if (this.autosaveEnabled && this.hasPendingSave(targetSession.id)) {
+        const saved = await this.flushSave(targetSession.id)
+        if (!saved) return false
+      } else if (targetSession.inFlightSave) {
+        await targetSession.inFlightSave.catch(() => false)
+      }
     }
 
     if (this.isDeleting(relPath) || this.isRenaming(relPath)) return false
@@ -1742,8 +1834,12 @@ export class MultiNoteLifecycleController {
 
     if (renameFailed) {
       const failedSession = this.findInternalByPath(relPath)
-      if (failedSession && failedSession.docRevision !== failedSession.savedRevision) {
-        void this.flushSave(failedSession.id)
+      if (
+        this.autosaveEnabled &&
+        failedSession &&
+        failedSession.docRevision !== failedSession.savedRevision
+      ) {
+        void this.flushSave(failedSession.id, { automatic: true })
       }
       this.api.onError?.(String(renameError))
       return false
@@ -1751,8 +1847,8 @@ export class MultiNoteLifecycleController {
 
     if (renamedSessionId) {
       const s = this.sessions.get(renamedSessionId)
-      if (s && s.docRevision !== s.savedRevision) {
-        void this.flushSave(s.id)
+      if (this.autosaveEnabled && s && s.docRevision !== s.savedRevision) {
+        void this.flushSave(s.id, { automatic: true })
       }
     }
     await this.api.onAfterMutate?.()
@@ -1820,8 +1916,12 @@ export class MultiNoteLifecycleController {
     if (deleteFailed) {
       this.api.onError?.(String(deleteError))
       const surviving = this.findInternalByPath(relPath)
-      if (surviving && surviving.docRevision !== surviving.savedRevision) {
-        void this.flushSave(surviving.id)
+      if (
+        this.autosaveEnabled &&
+        surviving &&
+        surviving.docRevision !== surviving.savedRevision
+      ) {
+        void this.flushSave(surviving.id, { automatic: true })
       }
       return false
     }
@@ -1833,8 +1933,10 @@ export class MultiNoteLifecycleController {
 
   async closeScope(
     matches: (path: string) => boolean,
-    performClose: () => Promise<void>
+    performClose: () => Promise<void>,
+    options?: { discard?: boolean }
   ): Promise<boolean> {
+    const discard = options?.discard === true
     this.closingMatchers.add(matches)
     for (const p of this.openRequestPaths.values()) {
       if (matches(p)) {
@@ -1860,16 +1962,18 @@ export class MultiNoteLifecycleController {
           await this.inFlightRename
         }
 
-        // Flush all matching sessions; abort if any fails
-        while (true) {
-          const pendingMatching = Array.from(this.sessions.values()).filter(
-            (s) => matches(s.note.path) && this.hasPendingSave(s.id)
-          )
-          if (pendingMatching.length === 0) break
-          for (const s of pendingMatching) {
-            const saved = await this.flushSave(s.id)
-            if (!saved) {
-              return
+        if (!discard) {
+          // Flush all matching sessions; abort if any fails
+          while (true) {
+            const pendingMatching = Array.from(this.sessions.values()).filter(
+              (s) => matches(s.note.path) && this.hasPendingSave(s.id)
+            )
+            if (pendingMatching.length === 0) break
+            for (const s of pendingMatching) {
+              const saved = await this.flushSave(s.id, { flushUntilClean: true })
+              if (!saved) {
+                return
+              }
             }
           }
         }
@@ -1906,11 +2010,13 @@ export class MultiNoteLifecycleController {
           const restoredIds: string[] = []
           for (const s of detached) {
             if (!this.sessions.has(s.id)) {
-              s.docRevision = 0
-              s.savedRevision = 0
-              s.saveState = 'saved'
-              s.externalConflict = false
-              s.externalDeleted = false
+              if (!discard) {
+                s.docRevision = 0
+                s.savedRevision = 0
+                s.saveState = 'saved'
+                s.externalConflict = false
+                s.externalDeleted = false
+              }
               this.sessions.set(s.id, s)
               restoredIds.push(s.id)
             }
@@ -1945,7 +2051,7 @@ export class MultiNoteLifecycleController {
   }
 
   dispose() {
-    if (!this.discardOnClose && this.hasPendingSave()) {
+    if (!this.discardOnClose && this.autosaveEnabled && this.hasPendingSave()) {
       void this.flushAllSaves()
     } else {
       for (const session of this.sessions.values()) {

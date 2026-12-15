@@ -7,6 +7,9 @@
 export interface CloseResponse {
     "id": string;
     "ok": boolean;
+    "cancelled"?: boolean;
+    "waiting"?: boolean;
+    "resuming"?: boolean;
 }
 
 /**

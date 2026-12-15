@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EditorSelection, EditorState } from '@codemirror/state'
+import { ensureSyntaxTree } from '@codemirror/language'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import {
   buildLivePreviewDecorations,
@@ -22,7 +23,8 @@ function collectDecorations(doc: string, selectionAnchor = doc.length): Collecte
     selection: EditorSelection.cursor(selectionAnchor),
     extensions: [markdown({ base: markdownLanguage })],
   })
-  const decos = buildLivePreviewDecorations(state, [{ from: 0, to: doc.length }])
+  const tree = ensureSyntaxTree(state, doc.length, 1000) ?? undefined
+  const decos = buildLivePreviewDecorations(state, [{ from: 0, to: doc.length }], tree)
   const result: CollectedDeco[] = []
   decos.between(0, doc.length, (from, to, value) => {
     const spec = value.spec as {

@@ -5,22 +5,42 @@ A lightweight, local-first Markdown and Zettelkasten desktop note editor powered
 ## Features
 
 - **Multiple Workspaces & Individual Files** — Open multiple Markdown folders simultaneously alongside standalone individual files (via UI, `Ctrl/Cmd + O`, or CLI arguments), with live filesystem watching (`fsnotify`), collapsible file trees, and workspace/file path safety checks.
-- **WYSIWYG Live Preview & Source Mode** — Built on CodeMirror 6 with one-click switching between Live Preview (headings, bold/italic/strikethrough, inline code, links, task checkboxes, blockquotes, fenced code blocks, horizontal rules, and `#tags`) and raw Markdown source.
+- **WYSIWYG Live Preview & Source Mode** — Built on CodeMirror 6 with one-click switching between Live Preview (headings, bold/italic/strikethrough, inline code, links, task checkboxes, blockquotes, fenced code blocks, horizontal rules, and `#tags`) and raw Markdown source, plus Live Mode keyboard shortcuts for inline and block formatting.
 - **Interactive GFM Table Editor** — Renders Markdown pipe tables directly in Live mode with inline cell editing, keyboard navigation (`Tab`, `Shift+Tab`, `Enter`, `Escape`), and Zettlr-style floating edge controls for inserting/deleting rows and columns and toggling column alignment.
 - **Instant Full-Text & `#tag` Search** — Fast in-memory Go indexing for instant full-text search with snippets and clickable `#tag` filtering.
-- **Reliable Autosave & Note Lifecycle** — Debounced autosave serialized with create, rename, and delete operations, plus close-time flush coordination with an unsaved-changes fallback dialog.
-- **Dark & Light Themes** — Built-in theme toggle persisted across sessions.
+- **Configurable Settings & Manual Saving** — Centralized settings dialog (`Ctrl/Cmd + ,`) for theme, default editing mode, font size, line wrapping, Source-mode line numbers, and configurable autosave (with customizable delay or full manual saving with unsaved-changes confirmation prompts on tab, workspace, and app close).
+- **Dark & Light Themes** — Built-in theme toggle synchronized with Settings and persisted across sessions.
 
 ## Keyboard Shortcuts
+
+### General & Navigation
 
 | Shortcut | Action |
 |---|---|
 | `Ctrl/Cmd + K` or `Ctrl/Cmd + P` | Focus note search |
+| `Ctrl/Cmd + ,` | Open Settings |
 | `Ctrl/Cmd + O` | Open individual file(s) |
 | `Ctrl/Cmd + N` | Create a new note |
 | `Ctrl/Cmd + S` | Save immediately |
+| `Ctrl/Cmd + W` | Close active tab |
+| `Ctrl/Cmd + E` | Export active note |
 | `Tab` / `Shift + Tab` (in table) | Move to next / previous cell (appends a row at the end) |
 | `Enter` / `Escape` (in table) | Move down a row / cancel cell edit |
+
+### Live Mode Formatting
+
+| Shortcut | Action | Markdown |
+|---|---|---|
+| `Ctrl/Cmd + B` | Bold | `**text**` |
+| `Ctrl/Cmd + I` | Italic | `*text*` |
+| `Ctrl/Cmd + Shift + X` | Strikethrough | `~~text~~` |
+| `` Ctrl/Cmd + ` `` | Inline code | `` `text` `` |
+| `Ctrl/Cmd + Shift + K` | Insert / unwrap link | `[text](url)` |
+| `Ctrl/Cmd + Alt + 1–6` | Heading level 1–6 | `#` through `######` |
+| `Ctrl/Cmd + Shift + 7` | Ordered list | `1. text` |
+| `Ctrl/Cmd + Shift + 8` | Bullet list | `- text` |
+| `Ctrl/Cmd + Shift + 9` | Task list | `- [ ] text` |
+| `Ctrl/Cmd + Shift + .` | Blockquote | `> text` |
 
 ## Installation
 
@@ -104,12 +124,15 @@ go test -v ./...
 ├── workspaceservice.go           # Workspace indexing, file watching, search, tags, and file CRUD
 ├── frontend/
 │   ├── src/
-│   │   ├── App.vue               # Main layout, sidebar, search/tags, and top/status bars
+│   │   ├── App.vue               # Main layout, sidebar, search/tags, top/status bars, and dialogs
+│   │   ├── settings.ts           # Centralized versioned settings store and legacy migration
 │   │   ├── noteLifecycle.ts      # Async note open/edit/autosave/rename/delete coordinator
 │   │   ├── components/
-│   │   │   ├── MarkdownEditor.vue # CodeMirror 6 wrapper with theme & Live/Source toggle
+│   │   │   ├── MarkdownEditor.vue # CodeMirror 6 wrapper with theme, preferences & Live/Source toggle
+│   │   │   ├── SettingsDialog.vue # Categorized Settings dialog (General, Editor, Files)
 │   │   │   └── FileTreeItem.vue   # Recursive workspace folder/note tree item
 │   │   └── editor/
+│   │       ├── formatting.ts     # Live Mode Markdown formatting commands & keymap
 │   │       ├── livePreview.ts    # CodeMirror 6 Live Preview decorations & theme
 │   │       ├── tableModel.ts     # GFM pipe table parser, cell escaping, and structural mutations
 │   │       └── tableWidget.ts    # Interactive table widget with Zettlr-style floating controls

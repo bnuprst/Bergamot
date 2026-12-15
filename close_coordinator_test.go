@@ -178,8 +178,17 @@ func TestParseCloseResponse(t *testing.T) {
 	if resp, ok := parseCloseResponse(&CloseResponse{ID: "8", OK: false}); !ok || resp.ID != "8" || resp.OK {
 		t.Fatalf("expected *CloseResponse to parse, got %+v (%v)", resp, ok)
 	}
-	if resp, ok := parseCloseResponse(map[string]any{"id": "9", "ok": true}); !ok || resp.ID != "9" || !resp.OK {
+	if resp, ok := parseCloseResponse(map[string]any{"id": "9", "ok": true}); !ok || resp.ID != "9" || !resp.OK || resp.Cancelled || resp.Waiting {
 		t.Fatalf("expected JSON map payload to parse, got %+v (%v)", resp, ok)
+	}
+	if resp, ok := parseCloseResponse(map[string]any{"id": "10", "ok": false, "waiting": true}); !ok || resp.ID != "10" || resp.OK || !resp.Waiting || resp.Cancelled {
+		t.Fatalf("expected waiting payload to parse, got %+v (%v)", resp, ok)
+	}
+	if resp, ok := parseCloseResponse(map[string]any{"id": "11", "ok": false, "cancelled": true}); !ok || resp.ID != "11" || resp.OK || !resp.Cancelled || resp.Waiting || resp.Resuming {
+		t.Fatalf("expected cancelled payload to parse, got %+v (%v)", resp, ok)
+	}
+	if resp, ok := parseCloseResponse(map[string]any{"id": "12", "ok": false, "resuming": true}); !ok || resp.ID != "12" || resp.OK || !resp.Resuming || resp.Waiting || resp.Cancelled {
+		t.Fatalf("expected resuming payload to parse, got %+v (%v)", resp, ok)
 	}
 	for _, bad := range []any{
 		nil,
@@ -239,5 +248,128 @@ func TestCloseCoordinatorEmitsCloseCancelledOnKeepOpenAfterTimeout(t *testing.T)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("expected emitCloseCancelled to fire when user chooses Keep Open")
+	}
+}
+
+func TestCloseCoordinatorWaitingPausesTimeoutAndHandlesCancelAndSave(t *testing.T) {
+	reqCh := make(chan string, 4)
+	var dialogCalls atomic.Int32
+	var closed atomic.Int32
+
+	c := &closeCoordinator{
+		timeout: 30 * time.Millisecond,
+		emitCloseRequest: func(id string) {
+			reqCh <- id
+		},
+		closeWindow: func() {
+			closed.Add(1)
+		},
+		discardAndClose: func() {},
+		showUnsavedDialog: func(_ string, _ func()) {
+			dialogCalls.Add(1)
+		},
+	}
+
+	if !c.OnWindowClosing() {
+		t.Fatal("expected initial close to be deferred")
+	}
+	req1 := <-reqCh
+
+	// Frontend signals it is showing an interactive confirmation dialog
+	c.OnCloseResponse(CloseResponse{ID: req1, OK: false, Waiting: true})
+
+	// Wait longer than the 30ms timeout — native timeout dialog must NOT appear
+	time.Sleep(80 * time.Millisecond)
+	if dialogCalls.Load() != 0 {
+		t.Fatalf("expected native timeout dialog not to appear while waiting, got %d", dialogCalls.Load())
+	}
+
+	// Duplicate close attempt while waiting should remain ignored
+	if !c.OnWindowClosing() {
+		t.Fatal("expected duplicate close while waiting to be cancelled")
+	}
+
+	// User cancels the frontend dialog -> stay open cleanly without native dialog
+	c.OnCloseResponse(CloseResponse{ID: req1, OK: false, Cancelled: true})
+	if dialogCalls.Load() != 0 {
+		t.Fatalf("expected no native dialog on user cancel, got %d", dialogCalls.Load())
+	}
+	if closed.Load() != 0 {
+		t.Fatalf("expected window not to close on user cancel, got %d", closed.Load())
+	}
+
+	// User triggers close again, waits, then confirms Save/Discard (OK: true)
+	if !c.OnWindowClosing() {
+		t.Fatal("expected second close attempt to be deferred")
+	}
+	req2 := <-reqCh
+	c.OnCloseResponse(CloseResponse{ID: req2, OK: false, Waiting: true})
+	time.Sleep(60 * time.Millisecond)
+	c.OnCloseResponse(CloseResponse{ID: req2, OK: true})
+
+	if closed.Load() != 1 {
+		t.Fatalf("expected window to close after confirmation, got %d", closed.Load())
+	}
+	if dialogCalls.Load() != 0 {
+		t.Fatalf("expected no native dialog on successful close, got %d", dialogCalls.Load())
+	}
+}
+
+func TestCloseCoordinatorResumingRestartsTimeoutWhenSaveHangs(t *testing.T) {
+	reqCh := make(chan string, 2)
+	dialogCh := make(chan string, 2)
+	cancelledCh := make(chan string, 2)
+	dismissCh := make(chan struct{})
+
+	c := &closeCoordinator{
+		timeout: 30 * time.Millisecond,
+		emitCloseRequest: func(id string) {
+			reqCh <- id
+		},
+		emitCloseCancelled: func(id string) {
+			cancelledCh <- id
+		},
+		closeWindow:     func() {},
+		discardAndClose: func() {},
+		showUnsavedDialog: func(message string, _ func()) {
+			dialogCh <- message
+			<-dismissCh
+		},
+	}
+
+	if !c.OnWindowClosing() {
+		t.Fatal("expected initial close to be deferred")
+	}
+	reqID := <-reqCh
+
+	// Pause timeout while confirmation dialog is open
+	c.OnCloseResponse(CloseResponse{ID: reqID, OK: false, Waiting: true})
+	time.Sleep(70 * time.Millisecond)
+	select {
+	case msg := <-dialogCh:
+		t.Fatalf("did not expect timeout dialog while waiting, got %q", msg)
+	default:
+	}
+
+	// User confirms Save -> resume timeout; if save hangs, timeout dialog must fire
+	c.OnCloseResponse(CloseResponse{ID: reqID, OK: false, Resuming: true})
+
+	select {
+	case msg := <-dialogCh:
+		if msg != closeSaveTimeoutMsg {
+			t.Fatalf("expected timeout message after resuming, got %q", msg)
+		}
+		dismissCh <- struct{}{}
+	case <-time.After(time.Second):
+		t.Fatal("expected timeout dialog after resuming when save hangs")
+	}
+
+	select {
+	case cancelledID := <-cancelledCh:
+		if cancelledID != reqID {
+			t.Fatalf("expected cancelled ID %q, got %q", reqID, cancelledID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected emitCloseCancelled after keeping open")
 	}
 }
