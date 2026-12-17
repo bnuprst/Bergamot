@@ -9,6 +9,11 @@ import { oneDark } from '@codemirror/theme-one-dark'
 import { computeMinimalChange, externalSyncAnnotation } from '../editor/externalSync'
 import { livePreviewExtension } from '../editor/livePreview'
 import { liveFormattingKeymap } from '../editor/formatting'
+import {
+  TabViewPool,
+  type TabEditorConfig,
+  type TabEditorEntry,
+} from '../editor/tabViewManager'
 
 const props = defineProps<{
   modelValue: string
@@ -27,22 +32,8 @@ const emit = defineEmits<{
   (e: 'save'): void
 }>()
 
-interface CachedEditorDoc {
-  state: EditorState
-  scrollTop: number
-  scrollLeft: number
-  theme: 'dark' | 'light'
-  wysiwyg: boolean
-  fontSize: number
-  lineWrapping: boolean
-  showLineNumbersInSource: boolean
-  readOnly: boolean
-}
-
 const hostRef = ref<HTMLElement | null>(null)
-let view: EditorView | null = null
-let activeKey = ''
-const cachedDocs = new Map<string, CachedEditorDoc>()
+const tabViews = new TabViewPool<EditorView, HTMLDivElement>()
 const themeCompartment = new Compartment()
 const modeCompartment = new Compartment()
 const fontSizeCompartment = new Compartment()
@@ -128,18 +119,29 @@ function readOnlyExtension(readOnly: boolean) {
   return [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]
 }
 
-function createEditorState(doc: string): EditorState {
+function currentConfig(): TabEditorConfig {
+  return {
+    theme: props.theme,
+    wysiwyg: props.wysiwyg,
+    fontSize: effectiveFontSize(),
+    lineWrapping: effectiveLineWrapping(),
+    showLineNumbersInSource: effectiveShowLineNumbersInSource(),
+    readOnly: props.readOnly === true,
+  }
+}
+
+function createEditorState(docKey: string, doc: string, config: TabEditorConfig): EditorState {
   return EditorState.create({
     doc,
     extensions: [
       basicSetup,
       markdown({ base: markdownLanguage, codeLanguages: languages }),
       baseTheme,
-      fontSizeCompartment.of(fontSizeExtension(effectiveFontSize())),
-      lineWrappingCompartment.of(lineWrappingExtension(effectiveLineWrapping())),
-      themeCompartment.of(themeExtension(props.theme)),
-      modeCompartment.of(modeExtension(props.wysiwyg, effectiveShowLineNumbersInSource())),
-      readOnlyCompartment.of(readOnlyExtension(props.readOnly === true)),
+      fontSizeCompartment.of(fontSizeExtension(config.fontSize)),
+      lineWrappingCompartment.of(lineWrappingExtension(config.lineWrapping)),
+      themeCompartment.of(themeExtension(config.theme)),
+      modeCompartment.of(modeExtension(config.wysiwyg, config.showLineNumbersInSource)),
+      readOnlyCompartment.of(readOnlyExtension(config.readOnly)),
       keymap.of([
         {
           key: 'Mod-s',
@@ -155,7 +157,7 @@ function createEditorState(doc: string): EditorState {
           !update.transactions.every((tr) => tr.annotation(externalSyncAnnotation))
         ) {
           suppressExternal = true
-          emit('update:modelValue', update.state.doc.toString(), activeKey)
+          emit('update:modelValue', update.state.doc.toString(), docKey)
           suppressExternal = false
         }
       }),
@@ -163,106 +165,68 @@ function createEditorState(doc: string): EditorState {
   })
 }
 
-function saveCurrentDocToCache() {
-  if (!view || !activeKey) return
-  cachedDocs.set(activeKey, {
-    state: view.state,
-    scrollTop: view.scrollDOM.scrollTop,
-    scrollLeft: view.scrollDOM.scrollLeft,
-    theme: props.theme,
-    wysiwyg: props.wysiwyg,
-    fontSize: effectiveFontSize(),
-    lineWrapping: effectiveLineWrapping(),
-    showLineNumbersInSource: effectiveShowLineNumbersInSource(),
-    readOnly: props.readOnly === true,
-  })
-}
-
-function syncViewDoc(targetContent: string) {
-  if (!view) return
-  const current = view.state.doc.toString()
-  const normalizedNext = view.state.toText(targetContent).toString()
+function syncViewDoc(targetView: EditorView, targetContent: string) {
+  const current = targetView.state.doc.toString()
+  const normalizedNext = targetView.state.toText(targetContent).toString()
   const change = computeMinimalChange(current, normalizedNext)
   if (change) {
-    view.dispatch({
+    targetView.dispatch({
       changes: change,
       annotations: externalSyncAnnotation.of(true),
     })
   }
 }
 
-function restoreScroll(scrollTop: number, scrollLeft: number) {
-  if (!view) return
-  const targetView = view
-  targetView.scrollDOM.scrollTop = scrollTop
-  targetView.scrollDOM.scrollLeft = scrollLeft
-  requestAnimationFrame(() => {
-    if (view !== targetView) return
-    targetView.scrollDOM.scrollTop = scrollTop
-    targetView.scrollDOM.scrollLeft = scrollLeft
-  })
+function reconfigureEntry(
+  entry: TabEditorEntry<EditorView, HTMLDivElement>,
+  next: TabEditorConfig
+) {
+  const effects: StateEffect<unknown>[] = []
+  if (entry.config.theme !== next.theme) {
+    effects.push(themeCompartment.reconfigure(themeExtension(next.theme)))
+  }
+  if (
+    entry.config.wysiwyg !== next.wysiwyg ||
+    entry.config.showLineNumbersInSource !== next.showLineNumbersInSource
+  ) {
+    effects.push(
+      modeCompartment.reconfigure(modeExtension(next.wysiwyg, next.showLineNumbersInSource))
+    )
+  }
+  if (entry.config.fontSize !== next.fontSize) {
+    effects.push(fontSizeCompartment.reconfigure(fontSizeExtension(next.fontSize)))
+  }
+  if (entry.config.lineWrapping !== next.lineWrapping) {
+    effects.push(lineWrappingCompartment.reconfigure(lineWrappingExtension(next.lineWrapping)))
+  }
+  if (entry.config.readOnly !== next.readOnly) {
+    effects.push(readOnlyCompartment.reconfigure(readOnlyExtension(next.readOnly)))
+  }
+  if (effects.length > 0) {
+    entry.view.dispatch({ effects })
+  }
 }
 
 function switchDocument(nextKey: string, nextContent: string) {
-  if (!hostRef.value) return
+  const host = hostRef.value
+  if (!host) return
 
-  if (view && activeKey && activeKey !== nextKey) {
-    saveCurrentDocToCache()
-  }
-
-  if (!nextKey) {
-    activeKey = ''
-    return
-  }
-
-  const cached = cachedDocs.get(nextKey)
-  const nextState = cached ? cached.state : createEditorState(nextContent)
-
-  if (!view) {
-    view = new EditorView({
-      state: nextState,
-      parent: hostRef.value,
-    })
-  } else {
-    view.setState(nextState)
-  }
-
-  activeKey = nextKey
-
-  if (cached) {
-    const effects: StateEffect<unknown>[] = []
-    if (cached.theme !== props.theme) {
-      effects.push(themeCompartment.reconfigure(themeExtension(props.theme)))
-    }
-    if (
-      cached.wysiwyg !== props.wysiwyg ||
-      cached.showLineNumbersInSource !== effectiveShowLineNumbersInSource()
-    ) {
-      effects.push(
-        modeCompartment.reconfigure(
-          modeExtension(props.wysiwyg, effectiveShowLineNumbersInSource())
-        )
-      )
-    }
-    if (cached.fontSize !== effectiveFontSize()) {
-      effects.push(fontSizeCompartment.reconfigure(fontSizeExtension(effectiveFontSize())))
-    }
-    if (cached.lineWrapping !== effectiveLineWrapping()) {
-      effects.push(
-        lineWrappingCompartment.reconfigure(lineWrappingExtension(effectiveLineWrapping()))
-      )
-    }
-    if (cached.readOnly !== (props.readOnly === true)) {
-      effects.push(readOnlyCompartment.reconfigure(readOnlyExtension(props.readOnly === true)))
-    }
-    if (effects.length > 0) {
-      view.dispatch({ effects })
-    }
-    syncViewDoc(nextContent)
-    restoreScroll(cached.scrollTop, cached.scrollLeft)
-  } else {
-    restoreScroll(0, 0)
-  }
+  tabViews.activate(nextKey, currentConfig(), {
+    createEntry: (key, config) => {
+      const pane = document.createElement('div')
+      pane.className = 'cm-tab-pane is-active'
+      host.appendChild(pane)
+      const view = new EditorView({
+        state: createEditorState(key, nextContent, config),
+        parent: pane,
+      })
+      return { key, pane, view, config }
+    },
+    reconfigureEntry,
+    syncContent: (entry) => {
+      syncViewDoc(entry.view, nextContent)
+    },
+  })
 }
 
 onMounted(() => {
@@ -270,16 +234,20 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  view?.destroy()
-  view = null
-  activeKey = ''
-  cachedDocs.clear()
+  tabViews.dispose()
 })
 
 watch(
-  () => props.docKey,
-  (nextKey) => {
-    switchDocument(nextKey, props.modelValue)
+  () => [props.docKey, props.modelValue] as const,
+  ([nextKey, nextContent]) => {
+    if (nextKey !== tabViews.getActiveKey()) {
+      switchDocument(nextKey, nextContent)
+      return
+    }
+    if (suppressExternal) return
+    const active = tabViews.getActiveEntry()
+    if (!active) return
+    syncViewDoc(active.view, nextContent)
   }
 )
 
@@ -287,71 +255,70 @@ watch(
   () => props.openDocKeys,
   (keys) => {
     if (!keys) return
-    const openSet = new Set(keys)
-    for (const key of Array.from(cachedDocs.keys())) {
-      if (!openSet.has(key)) {
-        cachedDocs.delete(key)
-      }
-    }
+    tabViews.prune(keys)
   },
   { deep: false }
 )
 
 watch(
-  () => props.modelValue,
-  (next) => {
-    if (suppressExternal || !view || !activeKey) return
-    syncViewDoc(next)
-  }
-)
-
-watch(
   () => props.theme,
   (next) => {
-    if (!view) return
-    view.dispatch({
+    const active = tabViews.getActiveEntry()
+    if (!active) return
+    active.view.dispatch({
       effects: themeCompartment.reconfigure(themeExtension(next)),
     })
+    active.config.theme = next
   }
 )
 
 watch(
   () => [props.wysiwyg, effectiveShowLineNumbersInSource()] as const,
   ([nextWysiwyg, nextShowLineNumbers]) => {
-    if (!view) return
-    view.dispatch({
+    const active = tabViews.getActiveEntry()
+    if (!active) return
+    active.view.dispatch({
       effects: modeCompartment.reconfigure(modeExtension(nextWysiwyg, nextShowLineNumbers)),
     })
+    active.config.wysiwyg = nextWysiwyg
+    active.config.showLineNumbersInSource = nextShowLineNumbers
   }
 )
 
 watch(
   () => effectiveFontSize(),
   (nextSize) => {
-    if (!view) return
-    view.dispatch({
+    const active = tabViews.getActiveEntry()
+    if (!active) return
+    active.view.dispatch({
       effects: fontSizeCompartment.reconfigure(fontSizeExtension(nextSize)),
     })
+    active.config.fontSize = nextSize
   }
 )
 
 watch(
   () => effectiveLineWrapping(),
   (nextWrap) => {
-    if (!view) return
-    view.dispatch({
+    const active = tabViews.getActiveEntry()
+    if (!active) return
+    active.view.dispatch({
       effects: lineWrappingCompartment.reconfigure(lineWrappingExtension(nextWrap)),
     })
+    active.config.lineWrapping = nextWrap
   }
 )
 
 watch(
   () => props.readOnly,
   (next) => {
-    if (!view) return
-    view.dispatch({
-      effects: readOnlyCompartment.reconfigure(readOnlyExtension(next === true)),
+    const active = tabViews.getActiveEntry()
+    if (!active) return
+    const nextReadOnly = next === true
+    active.view.dispatch({
+      effects: readOnlyCompartment.reconfigure(readOnlyExtension(nextReadOnly)),
     })
+    active.config.readOnly = nextReadOnly
   }
 )
 </script>
@@ -362,9 +329,30 @@ watch(
 
 <style scoped>
 .cm-host {
+  position: relative;
   flex: 1;
   min-height: 0;
   width: 100%;
   overflow: hidden;
+}
+
+.cm-host :deep(.cm-tab-pane) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.cm-host :deep(.cm-tab-pane.is-hidden) {
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.cm-host :deep(.cm-tab-pane.is-active) {
+  visibility: visible;
+  pointer-events: auto;
+  z-index: 1;
 }
 </style>

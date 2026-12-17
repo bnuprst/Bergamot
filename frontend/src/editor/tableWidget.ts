@@ -1391,7 +1391,7 @@ export class TableWidget extends WidgetType {
       const target = pendingCellFocus
       pendingCellFocus = null
       requestAnimationFrame(() => {
-        if (destroyed) return
+        if (destroyed || wrap.closest?.('[inert]')) return
         applyColumnLayout()
         enterCellEdit(target.row, target.col, target.scrollIntoView === true)
       })
