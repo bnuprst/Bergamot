@@ -255,6 +255,7 @@ jobs:
   release:
     name: Package Manifests & Publish Release
     needs: [test, build-windows, build-macos, build-linux]
+    if: always() && needs.test.result == 'success' && (needs.build-windows.result == 'success' || needs.build-linux.result == 'success' || needs.build-macos.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -272,9 +273,13 @@ jobs:
           cd dist
           sha256sum * > SHA256SUMS.txt
 
-          export WIN_AMD64_SHA=$(sha256sum bergamot-windows-amd64.zip | awk '{print $1}')
-          export WIN_ARM64_SHA=$(sha256sum bergamot-windows-arm64.zip | awk '{print $1}')
-          export MAC_DMG_SHA=$(sha256sum bergamot-macos-universal.dmg | awk '{print $1}')
+          if [ -f bergamot-windows-amd64.zip ] && [ -f bergamot-windows-arm64.zip ]; then
+            export WIN_AMD64_SHA=$(sha256sum bergamot-windows-amd64.zip | awk '{print $1}')
+            export WIN_ARM64_SHA=$(sha256sum bergamot-windows-arm64.zip | awk '{print $1}')
+          fi
+          if [ -f bergamot-macos-universal.dmg ]; then
+            export MAC_DMG_SHA=$(sha256sum bergamot-macos-universal.dmg | awk '{print $1}')
+          fi
 
           python3 - <<'PY'
           import json, os, pathlib
@@ -282,27 +287,36 @@ jobs:
           version = os.environ["VERSION"]
           repo = os.environ["REPO"]
 
-          scoop_path = pathlib.Path("../packaging/scoop/bergamot.json")
-          scoop = json.loads(scoop_path.read_text())
-          scoop["version"] = version
-          scoop["homepage"] = f"https://github.com/{repo}"
-          scoop["architecture"]["64bit"]["url"] = f"https://github.com/{repo}/releases/download/v{version}/bergamot-windows-amd64.zip"
-          scoop["architecture"]["64bit"]["hash"] = os.environ["WIN_AMD64_SHA"]
-          scoop["architecture"]["arm64"]["url"] = f"https://github.com/{repo}/releases/download/v{version}/bergamot-windows-arm64.zip"
-          scoop["architecture"]["arm64"]["hash"] = os.environ["WIN_ARM64_SHA"]
-          scoop["checkver"]["github"] = f"https://github.com/{repo}"
-          scoop["autoupdate"]["architecture"]["64bit"]["url"] = f"https://github.com/{repo}/releases/download/v$version/bergamot-windows-amd64.zip"
-          scoop["autoupdate"]["architecture"]["arm64"]["url"] = f"https://github.com/{repo}/releases/download/v$version/bergamot-windows-arm64.zip"
-          pathlib.Path("bergamot.json").write_text(json.dumps(scoop, indent=4) + "\n")
+          win_amd64_sha = os.environ.get("WIN_AMD64_SHA")
+          win_arm64_sha = os.environ.get("WIN_ARM64_SHA")
+          if win_amd64_sha and win_arm64_sha:
+              scoop_path = pathlib.Path("../packaging/scoop/bergamot.json")
+              scoop = json.loads(scoop_path.read_text())
+              scoop["version"] = version
+              scoop["homepage"] = f"https://github.com/{repo}"
+              scoop["architecture"]["64bit"]["url"] = f"https://github.com/{repo}/releases/download/v{version}/bergamot-windows-amd64.zip"
+              scoop["architecture"]["64bit"]["hash"] = win_amd64_sha
+              scoop["architecture"]["arm64"]["url"] = f"https://github.com/{repo}/releases/download/v{version}/bergamot-windows-arm64.zip"
+              scoop["architecture"]["arm64"]["hash"] = win_arm64_sha
+              scoop["checkver"]["github"] = f"https://github.com/{repo}"
+              scoop["autoupdate"]["architecture"]["64bit"]["url"] = f"https://github.com/{repo}/releases/download/v$version/bergamot-windows-amd64.zip"
+              scoop["autoupdate"]["architecture"]["arm64"]["url"] = f"https://github.com/{repo}/releases/download/v$version/bergamot-windows-arm64.zip"
+              pathlib.Path("bergamot.json").write_text(json.dumps(scoop, indent=4) + "\n")
+          else:
+              print("::warning::Windows zip artifacts missing; skipping Scoop manifest generation.")
 
-          cask_tmpl = pathlib.Path("../packaging/homebrew/bergamot.rb").read_text()
-          cask = (
-              cask_tmpl
-              .replace('version "0.1.0"', f'version "{version}"')
-              .replace('sha256 "REPLACE_WITH_SHA256"', f'sha256 "{os.environ["MAC_DMG_SHA"]}"')
-              .replace('https://github.com/bnuprst/Bergamot', f'https://github.com/{repo}')
-          )
-          pathlib.Path("bergamot.rb").write_text(cask)
+          mac_dmg_sha = os.environ.get("MAC_DMG_SHA")
+          if mac_dmg_sha:
+              cask_tmpl = pathlib.Path("../packaging/homebrew/bergamot.rb").read_text()
+              cask = (
+                  cask_tmpl
+                  .replace('version "0.1.0"', f'version "{version}"')
+                  .replace('sha256 "REPLACE_WITH_SHA256"', f'sha256 "{mac_dmg_sha}"')
+                  .replace('https://github.com/bnuprst/Bergamot', f'https://github.com/{repo}')
+              )
+              pathlib.Path("bergamot.rb").write_text(cask)
+          else:
+              print("::warning::macOS DMG artifact missing; skipping Homebrew cask manifest generation.")
           PY
 
       - name: Upload combined release artifacts
@@ -323,29 +337,52 @@ jobs:
 
           > This is a prerelease build. The Scoop bucket and Homebrew tap track stable releases only—download the platform artifacts attached below to test this build.
 
-          - **Windows:** Download `bergamot-windows-amd64-installer.exe` / `bergamot-windows-arm64-installer.exe` or portable `.zip` below.
-          - **macOS:** Download `bergamot-macos-universal.dmg` or `.zip` below. Builds are not yet Apple-notarized; if Gatekeeper blocks the first launch, run `xattr -cr /Applications/Bergamot.app` or allow it in **System Settings → Privacy & Security**.
-          - **Linux:** Download `.AppImage`, `.deb`, `.rpm`, or `.tar.gz` below.
           EOF
+            if [ -f dist/bergamot-windows-amd64.zip ] || [ -f dist/bergamot-windows-arm64.zip ]; then
+              echo "- **Windows:** Download \`bergamot-windows-amd64-installer.exe\` / \`bergamot-windows-arm64-installer.exe\` or portable \`.zip\` below." >> release-body.md
+            fi
+            if [ -f dist/bergamot-macos-universal.dmg ] || [ -f dist/bergamot-macos-universal.zip ]; then
+              echo "- **macOS:** Download \`bergamot-macos-universal.dmg\` or \`.zip\` below. Builds are not yet Apple-notarized; if Gatekeeper blocks the first launch, run \`xattr -cr /Applications/Bergamot.app\` or allow it in **System Settings → Privacy & Security**." >> release-body.md
+            else
+              echo "- **macOS:** Not included in this release (build did not complete)." >> release-body.md
+            fi
+            if [ -f dist/bergamot-linux-amd64.tar.gz ]; then
+              echo "- **Linux:** Download \`.AppImage\`, \`.deb\`, \`.rpm\`, or \`.tar.gz\` below." >> release-body.md
+            fi
           else
-            cat <<EOF > release-body.md
-          ### Quick Install
-
+            echo "### Quick Install" > release-body.md
+            echo "" >> release-body.md
+            if [ -f dist/bergamot.json ]; then
+              cat <<EOF >> release-body.md
           **Windows (Scoop):**
           \`\`\`powershell
           scoop bucket add ${OWNER} https://github.com/${OWNER}/scoop-bucket
           scoop install ${OWNER}/bergamot
           \`\`\`
 
+          EOF
+            fi
+            if [ -f dist/bergamot.rb ]; then
+              cat <<EOF >> release-body.md
           **macOS (Homebrew):**
           \`\`\`sh
           brew install --cask ${OWNER}/tap/bergamot
           \`\`\`
           > Note: Builds are not yet Apple-notarized. If macOS Gatekeeper blocks the first launch, run \`xattr -cr /Applications/Bergamot.app\` or allow it in **System Settings → Privacy & Security**.
 
+          EOF
+            else
+              cat <<EOF >> release-body.md
+          > **Note:** macOS artifacts are not included in this release because the macOS build did not complete.
+
+          EOF
+            fi
+            if [ -f dist/bergamot-linux-amd64.tar.gz ]; then
+              cat <<EOF >> release-body.md
           **Linux:**
           Download \`.AppImage\`, \`.deb\`, \`.rpm\`, or \`.tar.gz\` below.
           EOF
+            fi
           fi
 
       - name: Publish GitHub Release
@@ -371,32 +408,40 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/scoop-bucket.git" scoop-repo; then
-            mkdir -p scoop-repo/bucket
-            cp dist/bergamot.json scoop-repo/bucket/bergamot.json
-            (
-              cd scoop-repo
-              git add bucket/bergamot.json
-              if ! git diff --cached --quiet; then
-                git commit -m "bergamot: update to ${VERSION}"
-                git push
-              fi
-            )
+          if [ -f dist/bergamot.json ]; then
+            if git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/scoop-bucket.git" scoop-repo; then
+              mkdir -p scoop-repo/bucket
+              cp dist/bergamot.json scoop-repo/bucket/bergamot.json
+              (
+                cd scoop-repo
+                git add bucket/bergamot.json
+                if ! git diff --cached --quiet; then
+                  git commit -m "bergamot: update to ${VERSION}"
+                  git push
+                fi
+              )
+            else
+              echo "::warning::Could not clone ${OWNER}/scoop-bucket; skipping Scoop update"
+            fi
           else
-            echo "::warning::Could not clone ${OWNER}/scoop-bucket; skipping Scoop update"
+            echo "dist/bergamot.json not present; skipping Scoop update"
           fi
 
-          if git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/homebrew-tap.git" brew-repo; then
-            mkdir -p brew-repo/Casks
-            cp dist/bergamot.rb brew-repo/Casks/bergamot.rb
-            (
-              cd brew-repo
-              git add Casks/bergamot.rb
-              if ! git diff --cached --quiet; then
-                git commit -m "bergamot: update to ${VERSION}"
-                git push
-              fi
-            )
+          if [ -f dist/bergamot.rb ]; then
+            if git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/homebrew-tap.git" brew-repo; then
+              mkdir -p brew-repo/Casks
+              cp dist/bergamot.rb brew-repo/Casks/bergamot.rb
+              (
+                cd brew-repo
+                git add Casks/bergamot.rb
+                if ! git diff --cached --quiet; then
+                  git commit -m "bergamot: update to ${VERSION}"
+                  git push
+                fi
+              )
+            else
+              echo "::warning::Could not clone ${OWNER}/homebrew-tap; skipping Homebrew tap update"
+            fi
           else
-            echo "::warning::Could not clone ${OWNER}/homebrew-tap; skipping Homebrew tap update"
+            echo "dist/bergamot.rb not present; skipping Homebrew tap update"
           fi
