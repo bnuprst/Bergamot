@@ -20,6 +20,16 @@ import { SettingsStore, type AppSettings } from './settings'
 import { TabManager, type TabItem } from './tabManager'
 import { isPathInsideWorkspace, pathKey, relativeFromWorkspace, samePath } from './pathUtils'
 import { TreeStateStore } from './treeState'
+import { RefreshCoordinator } from './refreshCoordinator'
+import { getWorktreeItemLabel, getWorktreeItemTooltip } from './worktreeLabel'
+import type { ClipboardCopyOutcome } from './editor/tableWidget'
+import {
+  translate,
+  translateBackendError,
+  translatePlural,
+  type MessageKey,
+  type PluralBaseKey,
+} from './i18n'
 import {
   DEFAULT_SIDEBAR_WIDTH,
   KEYBOARD_RESIZE_LARGE_STEP,
@@ -59,6 +69,7 @@ const externalConflict = ref(false)
 const externalDeleted = ref(false)
 const isShuttingDown = ref(false)
 const statusError = ref('')
+const watcherError = ref('')
 const statusNotice = ref('')
 const exportDialogOpen = ref(false)
 const settingsDialogOpen = ref(false)
@@ -151,7 +162,7 @@ async function openPrompt(opts: {
     title: opts.title,
     message: opts.message,
     placeholder: opts.placeholder ?? '',
-    confirmLabel: opts.confirmLabel ?? 'OK',
+    confirmLabel: opts.confirmLabel ?? t('modal.ok'),
     value: opts.initialValue ?? '',
   }
   return new Promise<string | null>((resolve) => {
@@ -183,7 +194,7 @@ async function openConfirm(opts: {
     mode: 'confirm',
     title: opts.title,
     message: opts.message,
-    confirmLabel: opts.confirmLabel ?? 'Confirm',
+    confirmLabel: opts.confirmLabel ?? t('modal.confirm'),
     danger: opts.danger,
     value: '',
   }
@@ -216,6 +227,23 @@ const settingsStore = new SettingsStore(
 const settings = ref<AppSettings>(settingsStore.getSnapshot())
 const theme = computed<'dark' | 'light'>(() => settings.value.theme)
 const wysiwyg = computed<boolean>(() => settings.value.defaultMode === 'live')
+
+function t(key: MessageKey, params?: Record<string, string | number>): string {
+  return translate(settings.value.language, key, params)
+}
+
+function tp(baseKey: PluralBaseKey, count: number, extra?: Record<string, string | number>): string {
+  return translatePlural(settings.value.language, baseKey, count, extra)
+}
+
+function formatError(err: unknown): string {
+  return translateBackendError(settings.value.language, err)
+}
+
+function applyLanguage(lang: AppSettings['language']) {
+  document.documentElement.lang = lang
+  void Workspace.SetLocale(lang).catch(() => {})
+}
 
 const viewportWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1180)
 const sidebarWidth = ref(parseStoredSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY)))
@@ -301,6 +329,7 @@ function onSidebarResizerKeydown(e: KeyboardEvent) {
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 let unsubWorkspace: (() => void) | null = null
+let unsubWatcherError: (() => void) | null = null
 let unsubCloseRequested: (() => void) | null = null
 let unsubCloseCancelled: (() => void) | null = null
 let unsubDiscardClose: (() => void) | null = null
@@ -325,7 +354,7 @@ const tabManager = new TabManager({
   onAfterMutate: () => refreshWorkspaceData(),
   onExternalReload: (_tabId, _note, isActive) => {
     if (isActive) {
-      showStatusNotice('Reloaded changes from disk')
+      showStatusNotice(t('notice.reloadedFromDisk'))
     }
   },
   onStateChange: (next) => {
@@ -340,7 +369,7 @@ const tabManager = new TabManager({
     externalDeleted.value = active ? active.externalDeleted : false
   },
   onError: (msg) => {
-    statusError.value = msg
+    statusError.value = formatError(msg)
   },
   onClearError: () => {
     statusError.value = ''
@@ -374,11 +403,11 @@ const activeDisplayPath = computed(() => {
 const statusBarLeft = computed(() => {
   if (activeNote.value) return activeNote.value.path
   if (workspaces.value.length === 1) return workspaces.value[0].path
-  if (workspaces.value.length > 1) return `${workspaces.value.length} workspaces open`
+  if (workspaces.value.length > 1) return tp('statusbar.workspacesOpen', workspaces.value.length)
   if (openFiles.value.length > 0) {
-    return `${openFiles.value.length} open file${openFiles.value.length === 1 ? '' : 's'}`
+    return tp('statusbar.openFiles', openFiles.value.length)
   }
-  return 'No workspace or file open'
+  return t('statusbar.noSource')
 })
 
 const wordCount = computed(() => {
@@ -489,16 +518,18 @@ function syncOpenNotesOwnership() {
   })
 }
 
-async function refreshWorkspaceData() {
+const refreshCoordinator = new RefreshCoordinator(async () => {
   try {
-    const [nextWorkspaces, nextOpenFiles, nextTags] = await Promise.all([
+    const [nextWorkspaces, nextOpenFiles, nextTags, nextWatcherError] = await Promise.all([
       Workspace.GetWorkspaces(),
       Workspace.GetOpenFiles(),
       Workspace.GetTags(),
+      Workspace.GetWatcherError(),
     ])
     workspaces.value = nextWorkspaces ?? []
     openFiles.value = nextOpenFiles ?? []
     tags.value = nextTags ?? []
+    watcherError.value = nextWatcherError ?? ''
     treeState.prune(workspaces.value)
     syncOpenNotesOwnership()
     if (!hasAnySource.value) {
@@ -508,6 +539,22 @@ async function refreshWorkspaceData() {
     }
   } catch (err) {
     statusError.value = String(err)
+  }
+})
+
+async function refreshWorkspaceData() {
+  await refreshCoordinator.request()
+}
+
+async function refreshWorkspaceWatches() {
+  statusError.value = ''
+  try {
+    await Workspace.RefreshWorkspace()
+    await refreshWorkspaceData()
+    await tabManager.reloadAllFromDisk()
+    showStatusNotice(t('notice.workspaceRefreshed'))
+  } catch (err) {
+    statusError.value = formatError(err)
   }
 }
 
@@ -614,6 +661,14 @@ function onEditorChange(next: string, docKey?: string) {
   tabManager.onEditorChange(next, docKey)
 }
 
+function onEditorCopied(outcome: ClipboardCopyOutcome) {
+  if (outcome === 'failed') {
+    statusError.value = t('error.clipboardFailed')
+    return
+  }
+  showStatusNotice(t(outcome === 'plain-fallback' ? 'notice.copiedPlainFallback' : 'notice.copied'))
+}
+
 async function reloadActiveNoteFromDisk() {
   await tabManager.reloadFromDisk(undefined, { force: true })
 }
@@ -649,10 +704,10 @@ async function createNote(dirPath = '') {
     if (!targetDir) return
   }
   const name = await openPrompt({
-    title: 'New Note',
-    message: 'Enter a name for the new Markdown note:',
-    placeholder: 'ideas.md',
-    confirmLabel: 'Create',
+    title: t('modal.newNoteTitle'),
+    message: t('modal.newNoteMessage'),
+    placeholder: t('modal.newNotePlaceholder'),
+    confirmLabel: t('modal.create'),
   })
   if (!name?.trim()) return
   try {
@@ -660,15 +715,15 @@ async function createNote(dirPath = '') {
     await refreshWorkspaceData()
     await openNote(createdPath)
   } catch (err) {
-    statusError.value = String(err)
+    statusError.value = formatError(err)
   }
 }
 
 async function renameNote(targetPath: string, currentName: string) {
   const next = await openPrompt({
-    title: 'Rename Note',
+    title: t('modal.renameNoteTitle'),
     initialValue: currentName,
-    confirmLabel: 'Rename',
+    confirmLabel: t('modal.rename'),
     selectStem: true,
   })
   if (!next?.trim() || next.trim() === currentName) return
@@ -678,9 +733,9 @@ async function renameNote(targetPath: string, currentName: string) {
 async function deleteNote(targetPath: string) {
   const label = targetPath.split('/').pop() || targetPath
   const confirmed = await openConfirm({
-    title: 'Delete Note',
-    message: `Delete "${label}" from disk? This cannot be undone.`,
-    confirmLabel: 'Delete',
+    title: t('modal.deleteNoteTitle'),
+    message: t('modal.deleteNoteMessage', { name: label }),
+    confirmLabel: t('modal.delete'),
     danger: true,
   })
   if (!confirmed) return
@@ -771,9 +826,9 @@ async function handleExport(payload: {
     while (res.needsOverwriteConfirm && res.confirmToken) {
       const targetName = res.outputPath.split(/[\\/]/).pop() || res.outputPath
       const confirmed = await openConfirm({
-        title: 'Replace Existing File?',
-        message: `"${targetName}" already exists. Do you want to replace it?`,
-        confirmLabel: 'Replace',
+        title: t('modal.replaceTitle'),
+        message: t('modal.replaceMessage', { name: targetName }),
+        confirmLabel: t('modal.replace'),
         danger: true,
       })
       if (!confirmed) {
@@ -793,10 +848,10 @@ async function handleExport(payload: {
       exportDialogOpen.value = false
       exportTarget.value = null
       const outName = res.outputPath.split(/[\\/]/).pop() || res.outputPath
-      showStatusNotice(`Exported ${outName}`)
+      showStatusNotice(t('notice.exported', { name: outName }))
     }
   } catch (err) {
-    exportError.value = err instanceof Error ? err.message : String(err)
+    exportError.value = formatError(err)
   } finally {
     isExporting.value = false
   }
@@ -891,9 +946,14 @@ function onBeforeUnload() {
 
 onMounted(async () => {
   applyTheme(theme.value)
+  applyLanguage(settings.value.language)
   unsubSettings = settingsStore.subscribe((next) => {
+    const prevLang = settings.value.language
     settings.value = next
     applyTheme(next.theme)
+    if (next.language !== prevLang) {
+      applyLanguage(next.language)
+    }
     tabManager.setAutosaveConfig({
       enabled: next.autosave,
       delayMs: next.autosaveDelayMs,
@@ -906,9 +966,12 @@ onMounted(async () => {
   unsubWorkspace = Events.On('workspace:changed', (ev) => {
     const reason = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
     void refreshWorkspaceData()
-    if (reason === 'fs') {
+    if (reason === 'fs' || reason === 'refresh') {
       void tabManager.reloadAllFromDisk()
     }
+  })
+  unsubWatcherError = Events.On('workspace:watcher-error', (ev) => {
+    watcherError.value = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
   })
   unsubCloseRequested = Events.On('app:close-requested', async (ev) => {
     const id = typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? '')
@@ -989,6 +1052,7 @@ onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
   if (statusNoticeTimer) clearTimeout(statusNoticeTimer)
   unsubWorkspace?.()
+  unsubWatcherError?.()
   unsubCloseRequested?.()
   unsubCloseCancelled?.()
   unsubDiscardClose?.()
@@ -1005,19 +1069,19 @@ onBeforeUnmount(() => {
           <span class="workspace-name">Bergamot</span>
         </div>
         <div class="header-actions">
-          <button class="icon-btn" title="Open File (Ctrl+O)" @click="pickFiles">
+          <button class="icon-btn" :title="t('sidebar.openFileTitle')" @click="pickFiles">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2Z" />
               <path d="M9.5 2v3.5H13" />
             </svg>
           </button>
-          <button class="icon-btn" title="Add Workspace Folder" @click="pickWorkspace">
+          <button class="icon-btn" :title="t('sidebar.addWorkspaceTitle')" @click="pickWorkspace">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
               <path d="M8 7v3.5M6.25 8.75h3.5" />
             </svg>
           </button>
-          <button class="icon-btn" title="New Note (Ctrl+N)" @click="createNote('')">
+          <button class="icon-btn" :title="t('sidebar.newNoteTitle')" @click="createNote('')">
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M8 3.5v9M3.5 8h9" />
             </svg>
@@ -1030,16 +1094,16 @@ onBeforeUnmount(() => {
           ref="searchInputRef"
           v-model="searchQuery"
           type="search"
-          placeholder="Search notes… (Ctrl+K)"
+          :placeholder="t('sidebar.searchPlaceholder')"
           class="search-input"
         />
-        <button v-if="isFiltering" class="clear-btn" title="Clear filters" @click="clearFilters">
-          Clear
+        <button v-if="isFiltering" class="clear-btn" :title="t('sidebar.clearFiltersTitle')" @click="clearFilters">
+          {{ t('sidebar.clearFilters') }}
         </button>
       </div>
 
       <section v-if="tags.length" class="tags-section">
-        <div class="section-label">Tags</div>
+        <div class="section-label">{{ t('sidebar.tags') }}</div>
         <div class="tag-cloud">
           <button
             v-for="item in tags"
@@ -1056,20 +1120,20 @@ onBeforeUnmount(() => {
       <div class="list-area">
         <template v-if="!hasAnySource">
           <div class="empty-sidebar">
-            <p>Open a folder or Markdown file to get started.</p>
+            <p>{{ t('sidebar.emptyHint') }}</p>
             <div class="empty-actions">
-              <button class="primary-btn" @click="pickWorkspace">Add Workspace</button>
-              <button class="secondary-btn" @click="pickFiles">Open File</button>
+              <button class="primary-btn" @click="pickWorkspace">{{ t('sidebar.addWorkspace') }}</button>
+              <button class="secondary-btn" @click="pickFiles">{{ t('sidebar.openFile') }}</button>
             </div>
           </div>
         </template>
 
         <template v-else-if="isFiltering">
           <div class="section-label">
-            Matches ({{ searchResults.length }})
+            {{ t('sidebar.matches', { count: searchResults.length }) }}
             <span v-if="activeTag" class="filter-chip">#{{ activeTag }}</span>
           </div>
-          <div v-if="!searchResults.length" class="empty-hint">No matching notes.</div>
+          <div v-if="!searchResults.length" class="empty-hint">{{ t('sidebar.noMatchingNotes') }}</div>
           <button
             v-for="res in searchResults"
             :key="res.path"
@@ -1086,10 +1150,10 @@ onBeforeUnmount(() => {
         <template v-else>
           <section v-if="openFiles.length" class="sidebar-group">
             <div class="section-label">
-              <span>Open Files</span>
+              <span>{{ t('sidebar.openFiles') }}</span>
               <button
                 class="section-mini-btn"
-                title="Open File (Ctrl+O)"
+                :title="t('sidebar.openFileTitle')"
                 @click="pickFiles"
               >
                 +
@@ -1103,20 +1167,20 @@ onBeforeUnmount(() => {
               @click="openNote(file.path)"
             >
               <span class="standalone-icon">•</span>
-              <span class="standalone-label" :title="file.path">
-                {{ file.title || file.name }}
+              <span class="standalone-label" :title="getWorktreeItemTooltip(file, settings.worktreeLabel)">
+                {{ getWorktreeItemLabel(file, settings.worktreeLabel) }}
               </span>
               <div class="row-actions" @click.stop>
                 <button
                   class="mini-btn"
-                  title="Rename file"
+                  :title="t('sidebar.renameFileTitle')"
                   @click="renameNote(file.path, file.name)"
                 >
                   ✎
                 </button>
                 <button
                   class="mini-btn"
-                  title="Close file (keeps on disk)"
+                  :title="t('sidebar.closeFileTitle')"
                   @click="closeStandaloneFile(file.path)"
                 >
                   ×
@@ -1127,14 +1191,24 @@ onBeforeUnmount(() => {
 
           <section v-if="workspaces.length" class="sidebar-group">
             <div class="section-label">
-              <span>Workspaces</span>
-              <button
-                class="section-mini-btn"
-                title="Add Workspace Folder"
-                @click="pickWorkspace"
-              >
-                +
-              </button>
+              <span>{{ t('sidebar.workspaces') }}</span>
+              <div class="section-label-actions">
+                <button
+                  class="section-mini-btn"
+                  :title="t('sidebar.refreshWorkspace')"
+                  :aria-label="t('sidebar.refreshWorkspace')"
+                  @click="refreshWorkspaceWatches"
+                >
+                  ↻
+                </button>
+                <button
+                  class="section-mini-btn"
+                  :title="t('sidebar.addWorkspaceTitle')"
+                  @click="pickWorkspace"
+                >
+                  +
+                </button>
+              </div>
             </div>
             <div v-for="ws in workspaces" :key="ws.path" class="workspace-group">
               <div
@@ -1148,14 +1222,14 @@ onBeforeUnmount(() => {
                 <div class="row-actions" @click.stop>
                   <button
                     class="mini-btn"
-                    title="New note in workspace"
+                    :title="t('sidebar.newNoteInWorkspaceTitle')"
                     @click="createNote(ws.path)"
                   >
                     +
                   </button>
                   <button
                     class="mini-btn"
-                    title="Remove workspace (keeps files on disk)"
+                    :title="t('sidebar.removeWorkspaceTitle')"
                     @click="removeWorkspace(ws.path)"
                   >
                     ×
@@ -1165,8 +1239,8 @@ onBeforeUnmount(() => {
 
               <div v-if="!isWorkspaceCollapsed(ws.path)" class="workspace-children">
                 <div v-if="!ws.children?.length" class="empty-hint ws-empty">
-                  No Markdown files yet.
-                  <button class="link-btn" @click="createNote(ws.path)">Create one</button>
+                  {{ t('sidebar.noMarkdownFiles') }}
+                  <button class="link-btn" @click="createNote(ws.path)">{{ t('sidebar.createOne') }}</button>
                 </div>
                 <FileTreeItem
                   v-for="node in ws.children ?? []"
@@ -1174,6 +1248,8 @@ onBeforeUnmount(() => {
                   :node="node"
                   :active-path="activeNote?.path ?? ''"
                   :collapsed-folders="getCollapsedFolders(ws.path)"
+                  :worktree-label="settings.worktreeLabel"
+                  :language="settings.language"
                   :depth="1"
                   @select="openNote"
                   @toggle-dir="toggleDirCollapse(ws.path, $event)"
@@ -1193,12 +1269,12 @@ onBeforeUnmount(() => {
       :class="{ active: isResizingSidebar }"
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize sidebar"
+      :aria-label="t('sidebar.resizeLabel')"
       :aria-valuemin="MIN_SIDEBAR_WIDTH"
       :aria-valuemax="maxSidebarWidth"
       :aria-valuenow="effectiveSidebarWidth"
       tabindex="0"
-      title="Drag to resize sidebar (double-click to reset)"
+      :title="t('sidebar.resizeTitle')"
       @pointerdown="onSidebarResizeStart"
       @pointermove="onSidebarResizeMove"
       @pointerup="finishSidebarResize"
@@ -1218,35 +1294,35 @@ onBeforeUnmount(() => {
           >
             {{ activeDisplayPath }}
           </span>
-          <span v-if="activeNote?.isStandalone" class="standalone-badge">File</span>
+          <span v-if="activeNote?.isStandalone" class="standalone-badge">{{ t('topbar.standaloneBadge') }}</span>
           <div v-if="activeNote?.tags?.length" class="note-tags">
             <button
-              v-for="t in activeNote.tags"
-              :key="t"
+              v-for="tTag in activeNote.tags"
+              :key="tTag"
               class="tag-pill small"
-              @click="toggleTag(t)"
+              @click="toggleTag(tTag)"
             >
-              #{{ t }}
+              #{{ tTag }}
             </button>
           </div>
         </div>
         <div class="topbar-right">
           <span v-if="activeNote" class="save-badge" :class="saveState">
-            {{ saveState === 'saved' ? 'Saved' : saveState === 'saving' ? 'Saving…' : 'Unsaved' }}
+            {{ saveState === 'saved' ? t('topbar.saved') : saveState === 'saving' ? t('topbar.saving') : t('topbar.unsaved') }}
           </span>
           <button
             v-if="activeNote && saveState === 'dirty'"
             class="save-btn"
-            title="Save note (Ctrl+S)"
+            :title="t('topbar.saveTitle')"
             @click="flushSave"
           >
-            Save
+            {{ t('topbar.save') }}
           </button>
           <button
             v-if="activeNote"
             class="icon-btn"
-            title="Export note (Ctrl+E)"
-            aria-label="Export note"
+            :title="t('topbar.exportTitle')"
+            :aria-label="t('topbar.exportAria')"
             @click="openExportDialog"
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1258,18 +1334,18 @@ onBeforeUnmount(() => {
           <button
             class="mode-btn"
             :class="{ active: wysiwyg }"
-            title="Toggle WYSIWYG Live Preview / Raw Markdown"
+            :title="t('topbar.toggleModeTitle')"
             @click="toggleWysiwyg"
           >
-            {{ wysiwyg ? 'Live' : 'Source' }}
+            {{ wysiwyg ? t('topbar.modeLive') : t('topbar.modeSource') }}
           </button>
-          <button class="icon-btn" title="Toggle theme" @click="toggleTheme">
+          <button class="icon-btn" :title="t('topbar.toggleThemeTitle')" @click="toggleTheme">
             {{ theme === 'dark' ? '☀' : '☾' }}
           </button>
           <button
             class="icon-btn"
-            title="Settings (Ctrl+,)"
-            aria-label="Settings"
+            :title="t('topbar.settingsTitle')"
+            :aria-label="t('topbar.settingsAria')"
             @click="settingsDialogOpen = true"
           >
             <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1283,9 +1359,20 @@ onBeforeUnmount(() => {
       <DocumentTabs
         :tabs="tabs"
         :active-tab-id="activeTabId"
+        :language="settings.language"
         @activate="activateTab"
         @close="closeTab"
       />
+
+      <div v-if="watcherError" class="conflict-banner" role="alert">
+        <span>{{ t('banner.watcherError', { error: watcherError }) }}</span>
+        <div class="conflict-actions">
+          <button class="banner-btn primary" @click="refreshWorkspaceWatches">
+            {{ t('sidebar.refreshWorkspace') }}
+          </button>
+          <button class="banner-btn" @click="watcherError = ''">{{ t('banner.dismiss') }}</button>
+        </div>
+      </div>
 
       <div v-if="statusError" class="error-banner">
         <span>{{ statusError }}</span>
@@ -1296,8 +1383,8 @@ onBeforeUnmount(() => {
         <span>
           {{
             externalDeleted
-              ? 'This file was deleted or moved on disk.'
-              : 'This file changed on disk while you have unsaved edits.'
+              ? t('banner.externalDeleted')
+              : t('banner.externalChanged')
           }}
         </span>
         <div class="conflict-actions">
@@ -1306,28 +1393,28 @@ onBeforeUnmount(() => {
             class="banner-btn primary"
             @click="acceptExternalNoteDeletion"
           >
-            Close Note
+            {{ t('banner.closeNote') }}
           </button>
           <button
             v-else
             class="banner-btn primary"
             @click="reloadActiveNoteFromDisk"
           >
-            Reload from Disk
+            {{ t('banner.reloadFromDisk') }}
           </button>
           <button
             v-if="externalDeleted"
             class="banner-btn"
             @click="recreateDeletedNote"
           >
-            Recreate File
+            {{ t('banner.recreateFile') }}
           </button>
           <button
             v-else
             class="banner-btn"
             @click="keepLocalNoteChanges"
           >
-            Keep My Changes
+            {{ t('banner.keepMyChanges') }}
           </button>
         </div>
       </div>
@@ -1344,22 +1431,24 @@ onBeforeUnmount(() => {
         :line-wrapping="settings.lineWrapping"
         :show-line-numbers-in-source="settings.showLineNumbersInSource"
         :read-only="isShuttingDown"
+        :language="settings.language"
         @update:model-value="onEditorChange"
         @save="flushSave"
+        @copied="onEditorCopied"
       />
 
       <div v-if="!activeNote" class="welcome">
-        <h1>Bergamot</h1>
-        <p>Fast WYSIWYG Markdown notes &amp; instant #tag search powered by Go + Wails v3 + CodeMirror 6.</p>
+        <h1>{{ t('app.name') }}</h1>
+        <p>{{ t('app.tagline') }}</p>
         <div class="welcome-actions">
           <button class="primary-btn" @click="pickWorkspace">
-            {{ workspaces.length ? 'Add Workspace' : 'Open Workspace Folder' }}
+            {{ workspaces.length ? t('sidebar.addWorkspace') : t('sidebar.openWorkspaceFolder') }}
           </button>
           <button class="secondary-btn" @click="pickFiles">
-            Open File
+            {{ t('sidebar.openFile') }}
           </button>
           <button v-if="workspaces.length" class="secondary-btn" @click="createNote('')">
-            New Note
+            {{ t('sidebar.newNote') }}
           </button>
         </div>
       </div>
@@ -1367,7 +1456,7 @@ onBeforeUnmount(() => {
       <footer class="statusbar">
         <span v-if="statusNotice" class="status-notice">{{ statusNotice }}</span>
         <span v-else class="status-path" :title="statusBarLeft">{{ statusBarLeft }}</span>
-        <span v-if="activeNote">{{ wordCount }} words · {{ charCount }} chars</span>
+        <span v-if="activeNote">{{ tp('statusbar.words', wordCount) }} · {{ tp('statusbar.chars', charCount) }}</span>
       </footer>
     </main>
 
@@ -1394,7 +1483,7 @@ onBeforeUnmount(() => {
             class="secondary-btn"
             @click="closeModal(modalState.mode === 'confirm' ? false : null)"
           >
-            Cancel
+            {{ t('modal.cancel') }}
           </button>
           <button
             type="submit"
@@ -1410,6 +1499,7 @@ onBeforeUnmount(() => {
       :open="exportDialogOpen"
       :note-name="exportTarget?.name ?? activeNote?.name ?? ''"
       :exporting="isExporting"
+      :language="settings.language"
       :error="exportError"
       @close="closeExportDialog"
       @clear-error="exportError = ''"
@@ -1431,20 +1521,20 @@ onBeforeUnmount(() => {
       @click="onUnsavedBackdropClick"
     >
       <div v-if="unsavedDialogState" class="modal-card">
-        <h2 class="modal-title">Unsaved changes</h2>
+        <h2 class="modal-title">{{ t('unsaved.title') }}</h2>
         <p v-if="unsavedDialogState.fileNames.length === 1" class="modal-message">
-          "{{ unsavedDialogState.fileNames[0] }}" has unsaved changes. Do you want to save them before closing?
+          {{ t('unsaved.singleMessage', { name: unsavedDialogState.fileNames[0] }) }}
         </p>
         <template v-else>
           <p class="modal-message">
-            {{ unsavedDialogState.fileNames.length }} notes have unsaved changes. Do you want to save them before closing?
+            {{ tp('unsaved.multiMessage', unsavedDialogState.fileNames.length) }}
           </p>
           <ul class="unsaved-list">
             <li v-for="name in unsavedDialogState.fileNames.slice(0, 5)" :key="name">
               {{ name }}
             </li>
             <li v-if="unsavedDialogState.fileNames.length > 5" class="unsaved-more">
-              +{{ unsavedDialogState.fileNames.length - 5 }} more
+              {{ t('unsaved.more', { count: unsavedDialogState.fileNames.length - 5 }) }}
             </li>
           </ul>
         </template>
@@ -1454,7 +1544,7 @@ onBeforeUnmount(() => {
             class="secondary-btn"
             @click="closeUnsavedDialog('discard')"
           >
-            {{ unsavedDialogState.fileNames.length === 1 ? "Don't save" : 'Discard all' }}
+            {{ t('unsaved.discard') }}
           </button>
           <div class="unsaved-actions-right">
             <button
@@ -1462,7 +1552,7 @@ onBeforeUnmount(() => {
               class="secondary-btn"
               @click="closeUnsavedDialog('cancel')"
             >
-              Cancel
+              {{ t('modal.cancel') }}
             </button>
             <button
               ref="unsavedSaveBtnRef"
@@ -1471,7 +1561,7 @@ onBeforeUnmount(() => {
               autofocus
               @click="closeUnsavedDialog('save')"
             >
-              {{ unsavedDialogState.fileNames.length === 1 ? 'Save' : 'Save all' }}
+              {{ t('unsaved.save') }}
             </button>
           </div>
         </div>
@@ -1646,6 +1736,12 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+.section-label-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .section-mini-btn {

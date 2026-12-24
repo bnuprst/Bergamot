@@ -10,6 +10,7 @@ import {
 import { syntaxTree } from '@codemirror/language'
 import type { Tree } from '@lezer/common'
 import { tablePreviewField, tablePreviewTheme } from './tableWidget.ts'
+import { liveCopyExtension } from './liveCopy.ts'
 import {
   appendHighlightedText,
   collectSearchMatches,
@@ -624,5 +625,11 @@ export const livePreviewTheme = EditorView.baseTheme({
 })
 
 export function livePreviewExtension(): Extension {
-  return [tablePreviewField, livePreviewPlugin, livePreviewTheme, tablePreviewTheme]
+  return [
+    tablePreviewField,
+    livePreviewPlugin,
+    livePreviewTheme,
+    tablePreviewTheme,
+    liveCopyExtension(),
+  ]
 }

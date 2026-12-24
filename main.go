@@ -15,6 +15,7 @@ var assets embed.FS
 
 func init() {
 	application.RegisterEvent[string]("workspace:changed")
+	application.RegisterEvent[string]("workspace:watcher-error")
 	application.RegisterEvent[string]("app:close-requested")
 	application.RegisterEvent[CloseResponse]("app:close-response")
 	application.RegisterEvent[string]("app:close-cancelled")
@@ -68,13 +69,20 @@ func main() {
 			win.Close()
 		},
 		showUnsavedDialog: func(message string, onDiscard func()) {
+			loc := getLocaleStrings(workspace.GetLocale())
+			localizedMsg := message
+			if message == closeSaveFailedMsg {
+				localizedMsg = loc.closeSaveFailed
+			} else if message == closeSaveTimeoutMsg {
+				localizedMsg = loc.closeSaveTimeout
+			}
 			dlg := app.Dialog.Question().
-				SetTitle("Unsaved Changes").
-				SetMessage(message)
-			keepBtn := dlg.AddButton("Keep Open")
+				SetTitle(loc.unsavedTitle).
+				SetMessage(localizedMsg)
+			keepBtn := dlg.AddButton(loc.unsavedKeepOpen)
 			keepBtn.SetAsDefault()
 			keepBtn.SetAsCancel()
-			discardBtn := dlg.AddButton("Discard & Close")
+			discardBtn := dlg.AddButton(loc.unsavedDiscard)
 			discardBtn.OnClick(onDiscard)
 			dlg.AttachToWindow(win)
 			dlg.Show()

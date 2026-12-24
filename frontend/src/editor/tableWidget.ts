@@ -1,5 +1,5 @@
 import { isolateHistory, redo, undo, undoDepth } from '@codemirror/commands'
-import { RangeSetBuilder, StateField, Transaction, type EditorState } from '@codemirror/state'
+import { Facet, RangeSetBuilder, StateField, Transaction, type EditorState } from '@codemirror/state'
 import {
   Decoration,
   type DecorationSet,
@@ -8,6 +8,14 @@ import {
   WidgetType,
 } from '@codemirror/view'
 import { syntaxTree } from '@codemirror/language'
+import type { LanguageCode } from '../settings.ts'
+import { translate, type MessageKey } from '../i18n/index.ts'
+import {
+  mapRenderedCellOffsetToDocPos,
+  serializeTableRect,
+  writeClipboardPayload,
+  type PendingCellSnapshot,
+} from './clipboardSerializer.ts'
 import { computeTableColumnLayout } from './tableLayout.ts'
 import {
   applyInlineFormattingToText,
@@ -136,6 +144,8 @@ type IconName =
   | 'align-center'
   | 'align-right'
   | 'delete'
+  | 'copy'
+  | 'copy-md'
 
 const ICON_PATHS: Record<IconName, string[]> = {
   plus: ['M8 3.25v9.5', 'M3.25 8h9.5'],
@@ -163,6 +173,16 @@ const ICON_PATHS: Record<IconName, string[]> = {
   'align-center': ['M2.5 4h11', 'M4.25 8h7.5', 'M3.25 12h9.5'],
   'align-right': ['M2.5 4h11', 'M6 8h7.5', 'M4 12h9.5'],
   delete: ['M4.5 4.5l7 7', 'M11.5 4.5l-7 7'],
+  copy: [
+    'M5.5 5.5h7a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1Z',
+    'M3.5 10.5H3a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v.5',
+  ],
+  'copy-md': [
+    'M2.5 4.5h11a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-5a1 1 0 0 1 1-1Z',
+    'M4.25 9.5v-3l1.75 1.75L7.75 6.5v3',
+    'M11 6.25v3.25',
+    'M9.75 8.25 11 9.5l1.25-1.25',
+  ],
 }
 
 function createIcon(name: IconName): SVGSVGElement {
@@ -220,12 +240,49 @@ function computeCaretAfterExternalTextChange(oldText: string, newText: string): 
   return caret
 }
 
+export const editorLocaleFacet = Facet.define<LanguageCode, LanguageCode>({
+  combine: (values) => values[values.length - 1] ?? 'en',
+})
+
+export type ClipboardCopyOutcome = 'copied' | 'plain-fallback' | 'failed'
+
+export const editorClipboardNotifyFacet = Facet.define<
+  (outcome: ClipboardCopyOutcome) => void,
+  ((outcome: ClipboardCopyOutcome) => void) | null
+>({
+  combine: (values) => values[values.length - 1] ?? null,
+})
+
+export interface TableCellSelection {
+  anchorRow: number
+  anchorCol: number
+  focusRow: number
+  focusCol: number
+}
+
+export interface ActiveTableState {
+  tableFrom: number
+  tableTo: number
+  cellSelection: {
+    startRow: number
+    endRow: number
+    startCol: number
+    endCol: number
+  } | null
+  pendingCell: PendingCellSnapshot | null
+  clearSelection: () => void
+  extendSelectionByKey: (key: string) => boolean
+}
+
 interface TableDomController {
+  wrap: HTMLElement
   source: string
   parsed: ParsedTable
   searchMatches: readonly SearchHighlightRange[]
+  locale: LanguageCode
   activeRow: number
   activeCol: number
+  cellSelection: TableCellSelection | null
   editing: {
     rowIdx: number
     colIdx: number
@@ -239,31 +296,108 @@ interface TableDomController {
   } | null
   positionControls: () => void
   applyColumnLayout: () => void
+  applyLocale: (locale: LanguageCode) => void
+  clearCellSelection: () => void
+  extendCellSelectionByKey: (key: string) => boolean
+  docPosAtPoint: (x: number, y: number) => number | null
   refreshSearchHighlights: (scrollSelected: boolean) => void
   coordsAt: (pos: number, side: number) => Rect | null
   cleanup: () => void
 }
 
 const controllers = new WeakMap<HTMLElement, TableDomController>()
+const viewControllers = new WeakMap<EditorView, Set<TableDomController>>()
 let pendingCellFocus: { tableFrom: number; row: number; col: number; scrollIntoView?: boolean } | null = null
+
+export function getActiveTableState(view: EditorView): ActiveTableState | null {
+  const set = viewControllers.get(view)
+  if (!set) return null
+  let editingCtrl: TableDomController | null = null
+  for (const ctrl of set) {
+    if (ctrl.cellSelection) {
+      return {
+        tableFrom: ctrl.parsed.from,
+        tableTo: ctrl.parsed.to,
+        cellSelection: {
+          startRow: Math.min(ctrl.cellSelection.anchorRow, ctrl.cellSelection.focusRow),
+          endRow: Math.max(ctrl.cellSelection.anchorRow, ctrl.cellSelection.focusRow),
+          startCol: Math.min(ctrl.cellSelection.anchorCol, ctrl.cellSelection.focusCol),
+          endCol: Math.max(ctrl.cellSelection.anchorCol, ctrl.cellSelection.focusCol),
+        },
+        pendingCell: ctrl.editing
+          ? {
+              tableFrom: ctrl.parsed.from,
+              rowIdx: ctrl.editing.rowIdx,
+              colIdx: ctrl.editing.colIdx,
+              text: ctrl.editing.getRawText(),
+            }
+          : null,
+        clearSelection: () => ctrl.clearCellSelection(),
+        extendSelectionByKey: (key) => ctrl.extendCellSelectionByKey(key),
+      }
+    }
+    if (ctrl.editing) {
+      editingCtrl = ctrl
+    }
+  }
+  if (editingCtrl && editingCtrl.editing) {
+    return {
+      tableFrom: editingCtrl.parsed.from,
+      tableTo: editingCtrl.parsed.to,
+      cellSelection: null,
+      pendingCell: {
+        tableFrom: editingCtrl.parsed.from,
+        rowIdx: editingCtrl.editing.rowIdx,
+        colIdx: editingCtrl.editing.colIdx,
+        text: editingCtrl.editing.getRawText(),
+      },
+      clearSelection: () => editingCtrl?.clearCellSelection(),
+      extendSelectionByKey: (key) => editingCtrl?.extendCellSelectionByKey(key) ?? false,
+    }
+  }
+  return null
+}
+
+export function clearAllTableSelections(view: EditorView, except?: TableDomController) {
+  const set = viewControllers.get(view)
+  if (!set) return
+  for (const ctrl of set) {
+    if (ctrl !== except) {
+      ctrl.clearCellSelection()
+    }
+  }
+}
+
+export function getTableCellDocPosAtPoint(view: EditorView, x: number, y: number): number | null {
+  const set = viewControllers.get(view)
+  if (!set) return null
+  for (const ctrl of set) {
+    const pos = ctrl.docPosAtPoint(x, y)
+    if (pos !== null) return pos
+  }
+  return null
+}
 
 export class TableWidget extends WidgetType {
   readonly source: string
   readonly from: number
   readonly to: number
   readonly searchMatches: readonly SearchHighlightRange[]
+  readonly locale: LanguageCode
 
   constructor(
     source: string,
     from: number,
     to: number,
-    searchMatches: readonly SearchHighlightRange[] = []
+    searchMatches: readonly SearchHighlightRange[] = [],
+    locale: LanguageCode = 'en'
   ) {
     super()
     this.source = source
     this.from = from
     this.to = to
     this.searchMatches = searchMatches
+    this.locale = locale
   }
 
   eq(other: TableWidget) {
@@ -271,6 +405,7 @@ export class TableWidget extends WidgetType {
       other.source === this.source &&
       other.from === this.from &&
       other.to === this.to &&
+      other.locale === this.locale &&
       searchHighlightRangesEqual(other.searchMatches, this.searchMatches)
     )
   }
@@ -278,6 +413,10 @@ export class TableWidget extends WidgetType {
   updateDOM(dom: HTMLElement): boolean {
     const controller = controllers.get(dom)
     if (!controller) return false
+
+    if (this.locale !== controller.locale) {
+      controller.applyLocale(this.locale)
+    }
 
     if (!controller.editing) {
       if (
@@ -381,20 +520,181 @@ export class TableWidget extends WidgetType {
     }
 
     const controller: TableDomController = {
+      wrap,
       source: this.source,
       parsed: initialParsed,
       searchMatches: this.searchMatches,
+      locale: this.locale,
       activeRow: 0,
       activeCol: 0,
+      cellSelection: null,
       editing: null,
       positionControls: () => {},
       applyColumnLayout,
+      applyLocale: () => {},
+      clearCellSelection: () => {},
+      extendCellSelectionByKey: () => false,
+      docPosAtPoint: () => null,
       refreshSearchHighlights: () => {},
       coordsAt: () => null,
       cleanup: () => {},
     }
     controllers.set(wrap, controller)
+    let ctrlSet = viewControllers.get(view)
+    if (!ctrlSet) {
+      ctrlSet = new Set()
+      viewControllers.set(view, ctrlSet)
+    }
+    ctrlSet.add(controller)
     applyColumnLayout()
+
+    const t = (key: MessageKey) => translate(controller.locale, key)
+
+    const getPendingSnapshot = (): PendingCellSnapshot | null => {
+      if (!controller.editing) return null
+      return {
+        tableFrom: controller.parsed.from,
+        rowIdx: controller.editing.rowIdx,
+        colIdx: controller.editing.colIdx,
+        text: controller.editing.getRawText(),
+      }
+    }
+
+    const notifyCopied = (outcome: ClipboardCopyOutcome) => {
+      const cb = view.state.facet(editorClipboardNotifyFacet)
+      cb?.(outcome)
+    }
+
+    const resolveCellCharOffsetAtPoint = (cellEl: HTMLElement, x: number, y: number): number => {
+      const textLen = (cellEl.textContent ?? '').length
+      if (textLen === 0) return 0
+
+      if (typeof document !== 'undefined') {
+        let hitNode: Node | null = null
+        let hitOffset = 0
+        const docAny = document as Document & {
+          caretPositionFromPoint?: (px: number, py: number) => { offsetNode: Node; offset: number } | null
+          caretRangeFromPoint?: (px: number, py: number) => Range | null
+        }
+        if (typeof docAny.caretPositionFromPoint === 'function') {
+          const pos = docAny.caretPositionFromPoint(x, y)
+          if (pos) {
+            hitNode = pos.offsetNode
+            hitOffset = pos.offset
+          }
+        } else if (typeof docAny.caretRangeFromPoint === 'function') {
+          const range = docAny.caretRangeFromPoint(x, y)
+          if (range) {
+            hitNode = range.startContainer
+            hitOffset = range.startOffset
+          }
+        }
+
+        if (hitNode && typeof cellEl.contains === 'function' && cellEl.contains(hitNode)) {
+          if (typeof document.createRange === 'function') {
+            try {
+              const prefixRange = document.createRange()
+              prefixRange.selectNodeContents(cellEl)
+              prefixRange.setEnd(hitNode, hitOffset)
+              return Math.max(0, Math.min(textLen, prefixRange.toString().length))
+            } catch {
+              // Fall through to proportional estimate
+            }
+          }
+        }
+      }
+
+      if (typeof cellEl.getBoundingClientRect === 'function') {
+        const rect = cellEl.getBoundingClientRect()
+        if (rect.width > 0) {
+          const ratio = Math.max(0, Math.min(1, (x - rect.left) / rect.width))
+          return Math.round(ratio * textLen)
+        }
+      }
+      return 0
+    }
+
+    const renderCellSelection = () => {
+      const sel = controller.cellSelection
+      const r0 = sel ? Math.min(sel.anchorRow, sel.focusRow) : -1
+      const r1 = sel ? Math.max(sel.anchorRow, sel.focusRow) : -1
+      const c0 = sel ? Math.min(sel.anchorCol, sel.focusCol) : -1
+      const c1 = sel ? Math.max(sel.anchorCol, sel.focusCol) : -1
+      wrap.classList.toggle('cm-live-table-has-selection', sel !== null)
+      for (let r = 0; r < cellElements.length; r++) {
+        const rowEls = cellElements[r]
+        if (!rowEls) continue
+        for (let c = 0; c < rowEls.length; c++) {
+          const selected = sel !== null && r >= r0 && r <= r1 && c >= c0 && c <= c1
+          rowEls[c].classList.toggle('cm-live-cell-selected', selected)
+        }
+      }
+    }
+
+    controller.clearCellSelection = () => {
+      if (!controller.cellSelection) return
+      controller.cellSelection = null
+      renderCellSelection()
+    }
+
+    const setCellSelection = (anchorRow: number, anchorCol: number, focusRow: number, focusCol: number) => {
+      clearAllTableSelections(view, controller)
+      const maxRow = Math.max(0, getRowCount() - 1)
+      const maxCol = Math.max(0, controller.parsed.colCount - 1)
+      controller.cellSelection = {
+        anchorRow: Math.max(0, Math.min(maxRow, anchorRow)),
+        anchorCol: Math.max(0, Math.min(maxCol, anchorCol)),
+        focusRow: Math.max(0, Math.min(maxRow, focusRow)),
+        focusCol: Math.max(0, Math.min(maxCol, focusCol)),
+      }
+      controller.activeRow = controller.cellSelection.focusRow
+      controller.activeCol = controller.cellSelection.focusCol
+      renderCellSelection()
+      controller.positionControls()
+    }
+
+    controller.extendCellSelectionByKey = (key: string): boolean => {
+      if (!controller.cellSelection) return false
+      const { anchorRow, anchorCol, focusRow, focusCol } = controller.cellSelection
+      const maxRow = Math.max(0, getRowCount() - 1)
+      const maxCol = Math.max(0, controller.parsed.colCount - 1)
+      let nextRow = focusRow
+      let nextCol = focusCol
+      if (key === 'ArrowUp') nextRow = Math.max(0, focusRow - 1)
+      else if (key === 'ArrowDown') nextRow = Math.min(maxRow, focusRow + 1)
+      else if (key === 'ArrowLeft') nextCol = Math.max(0, focusCol - 1)
+      else if (key === 'ArrowRight') nextCol = Math.min(maxCol, focusCol + 1)
+      else return false
+      setCellSelection(anchorRow, anchorCol, nextRow, nextCol)
+      return true
+    }
+
+    controller.docPosAtPoint = (x: number, y: number): number | null => {
+      if (typeof wrap.getBoundingClientRect !== 'function') return null
+      const wrapRect = wrap.getBoundingClientRect()
+      if (y < wrapRect.top || y > wrapRect.bottom || x < wrapRect.left || x > wrapRect.right) {
+        return null
+      }
+      for (let r = 0; r < cellElements.length; r++) {
+        const rowEls = cellElements[r]
+        if (!rowEls) continue
+        for (let c = 0; c < rowEls.length; c++) {
+          const el = rowEls[c]
+          if (typeof el.getBoundingClientRect !== 'function') continue
+          const rect = el.getBoundingClientRect()
+          if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+            const cell = getCell(r, c)
+            if (cell) {
+              const charOffset = resolveCellCharOffsetAtPoint(el, x, y)
+              return mapRenderedCellOffsetToDocPos(view.state.doc.toString(), cell, charOffset)
+            }
+          }
+        }
+      }
+      return y < (wrapRect.top + wrapRect.bottom) / 2
+        ? controller.parsed.from
+        : controller.parsed.to
+    }
 
     const getCell = (rowIdx: number, colIdx: number): ParsedCell | undefined => {
       const row = rowIdx === 0 ? controller.parsed.headers : controller.parsed.rows[rowIdx - 1]
@@ -611,7 +911,7 @@ export class TableWidget extends WidgetType {
       input.className = 'cm-live-cell-input'
       input.rows = 1
       input.value = initialText
-      input.setAttribute('aria-label', rowIdx === 0 ? 'Edit table header cell' : 'Edit table cell')
+      input.setAttribute('aria-label', t(rowIdx === 0 ? 'table.editHeaderCell' : 'table.editCell'))
 
       el.classList.add('cm-live-cell-editing')
       el.textContent = ''
@@ -981,12 +1281,24 @@ export class TableWidget extends WidgetType {
       controller.positionControls()
     }
 
+    const findCellCoords = (target: EventTarget | null): { row: number; col: number } | null => {
+      if (!target || typeof (target as HTMLElement).closest !== 'function') return null
+      const cellEl = (target as HTMLElement).closest('td, th') as HTMLTableCellElement | null
+      if (!cellEl || !table.contains(cellEl)) return null
+      const rAttr = cellEl.getAttribute('data-row')
+      const cAttr = cellEl.getAttribute('data-col')
+      if (rAttr === null || cAttr === null) return null
+      return { row: Number(rAttr), col: Number(cAttr) }
+    }
+
     const bindCell = (
       el: HTMLTableCellElement,
       cell: ParsedCell,
       rowIdx: number,
       colIdx: number
     ) => {
+      el.setAttribute('data-row', String(rowIdx))
+      el.setAttribute('data-col', String(colIdx))
       const align = initialParsed.alignments[colIdx]
       if (align) el.style.textAlign = align
       renderCellContent(el, cell.text, cell)
@@ -1000,6 +1312,7 @@ export class TableWidget extends WidgetType {
         }
       })
       el.addEventListener('mousedown', (e) => {
+        if (typeof e.button === 'number' && e.button !== 0) return
         if (
           controller.editing &&
           controller.editing.rowIdx === rowIdx &&
@@ -1014,11 +1327,101 @@ export class TableWidget extends WidgetType {
         }
         e.preventDefault()
         e.stopPropagation()
-        if (controller.editing) {
-          controller.editing.finish(true, { row: rowIdx, col: colIdx })
-        } else {
-          enterCellEdit(rowIdx, colIdx)
+
+        // Shift+Click extends rectangular table selection
+        if (e.shiftKey) {
+          if (controller.editing) {
+            controller.editing.finish(true)
+          }
+          const anchorRow = controller.cellSelection?.anchorRow ?? controller.activeRow
+          const anchorCol = controller.cellSelection?.anchorCol ?? controller.activeCol
+          setCellSelection(anchorRow, anchorCol, rowIdx, colIdx)
+          view.focus()
+          return
         }
+
+        // Preserve immediate edit behavior in non-browser/synthetic unit test environments
+        if (
+          typeof e.clientX !== 'number' ||
+          typeof window === 'undefined' ||
+          typeof window.addEventListener !== 'function'
+        ) {
+          controller.clearCellSelection()
+          if (controller.editing) {
+            controller.editing.finish(true, { row: rowIdx, col: colIdx })
+          } else {
+            enterCellEdit(rowIdx, colIdx)
+          }
+          return
+        }
+
+        const startX = e.clientX
+        const startY = e.clientY
+        const startCell = getCell(rowIdx, colIdx)
+        let dragging = false
+        let crossBlockAnchor: number | null = null
+
+        const onMouseMove = (moveEvent: MouseEvent) => {
+          const dist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY)
+          const hovered = findCellCoords(moveEvent.target)
+          if (!dragging && dist < 5 && (!hovered || (hovered.row === rowIdx && hovered.col === colIdx))) {
+            return
+          }
+          if (!dragging) {
+            dragging = true
+            if (controller.editing) {
+              controller.editing.finish(true)
+            }
+          }
+
+          if (hovered && crossBlockAnchor === null) {
+            setCellSelection(rowIdx, colIdx, hovered.row, hovered.col)
+            return
+          }
+
+          // Pointer left the table: transition to a linear CodeMirror selection across blocks
+          if (crossBlockAnchor === null) {
+            if (startCell) {
+              const startOffset = resolveCellCharOffsetAtPoint(el, startX, startY)
+              crossBlockAnchor = mapRenderedCellOffsetToDocPos(
+                view.state.doc.toString(),
+                startCell,
+                startOffset
+              )
+            } else {
+              crossBlockAnchor = controller.parsed.from
+            }
+            controller.clearCellSelection()
+          }
+          let headPos = getTableCellDocPosAtPoint(view, moveEvent.clientX, moveEvent.clientY)
+          if (headPos === null) {
+            headPos = view.posAtCoords({ x: moveEvent.clientX, y: moveEvent.clientY })
+          }
+          if (headPos !== null) {
+            view.dispatch({
+              selection: { anchor: crossBlockAnchor, head: headPos },
+              annotations: Transaction.addToHistory.of(false),
+            })
+          }
+        }
+
+        const onMouseUp = () => {
+          window.removeEventListener('mousemove', onMouseMove)
+          window.removeEventListener('mouseup', onMouseUp)
+          if (!dragging) {
+            controller.clearCellSelection()
+            if (controller.editing) {
+              controller.editing.finish(true, { row: rowIdx, col: colIdx })
+            } else {
+              enterCellEdit(rowIdx, colIdx)
+            }
+          } else {
+            view.focus()
+          }
+        }
+
+        window.addEventListener('mousemove', onMouseMove)
+        window.addEventListener('mouseup', onMouseUp)
       })
     }
 
@@ -1097,18 +1500,47 @@ export class TableWidget extends WidgetType {
       view.dispatch({ changes })
     }
 
+    const localizedControls: Array<{ el: HTMLElement; key: MessageKey; setTitle?: boolean }> = []
+    const registerLocalized = (el: HTMLElement, key: MessageKey, setTitle = true) => {
+      localizedControls.push({ el, key, setTitle })
+      const label = t(key)
+      el.setAttribute('aria-label', label)
+      if (setTitle) {
+        el.title = label
+      }
+    }
+
+    controller.applyLocale = (nextLocale: LanguageCode) => {
+      controller.locale = nextLocale
+      for (const item of localizedControls) {
+        const label = translate(nextLocale, item.key)
+        item.el.setAttribute('aria-label', label)
+        if (item.setTitle) {
+          item.el.title = label
+        }
+      }
+      if (controller.editing) {
+        controller.editing.input.setAttribute(
+          'aria-label',
+          translate(
+            nextLocale,
+            controller.editing.rowIdx === 0 ? 'table.editHeaderCell' : 'table.editCell'
+          )
+        )
+      }
+    }
+
     const createControlButton = (
       icon: IconName,
-      title: string,
+      labelKey: MessageKey,
       onAction: () => void,
       className = 'cm-live-table-btn'
     ): HTMLButtonElement => {
       const btn = document.createElement('button')
       btn.type = 'button'
-      btn.tabIndex = -1
+      btn.tabIndex = 0
       btn.className = className
-      btn.title = title
-      btn.setAttribute('aria-label', title)
+      registerLocalized(btn, labelKey, true)
       btn.appendChild(createIcon(icon))
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault()
@@ -1134,9 +1566,9 @@ export class TableWidget extends WidgetType {
     const topBar = document.createElement('div')
     topBar.className = 'cm-live-table-bar cm-live-table-bar-top'
     topBar.setAttribute('role', 'toolbar')
-    topBar.setAttribute('aria-label', 'Column controls')
+    registerLocalized(topBar, 'table.columnControls', false)
 
-    const insertColLeftBtn = createControlButton('col-left', 'Insert column left', () => {
+    const insertColLeftBtn = createControlButton('col-left', 'table.insertColLeft', () => {
       const col = controller.activeCol
       runStructuralAction(
         (parsed, snap) => {
@@ -1147,7 +1579,7 @@ export class TableWidget extends WidgetType {
       )
     })
 
-    const insertColRightBtn = createControlButton('col-right', 'Insert column right', () => {
+    const insertColRightBtn = createControlButton('col-right', 'table.insertColRight', () => {
       const col = controller.activeCol + 1
       runStructuralAction(
         (parsed, snap) => {
@@ -1158,8 +1590,8 @@ export class TableWidget extends WidgetType {
       )
     })
 
-    const makeAlignButton = (icon: IconName, align: Exclude<CellAlign, null>, label: string) =>
-      createControlButton(icon, label, () => {
+    const makeAlignButton = (icon: IconName, align: Exclude<CellAlign, null>, labelKey: MessageKey) =>
+      createControlButton(icon, labelKey, () => {
         const col = controller.activeCol
         runStructuralAction(
           (parsed, snap) => {
@@ -1176,13 +1608,13 @@ export class TableWidget extends WidgetType {
         )
       })
 
-    const alignLeftBtn = makeAlignButton('align-left', 'left', 'Align column left')
-    const alignCenterBtn = makeAlignButton('align-center', 'center', 'Align column center')
-    const alignRightBtn = makeAlignButton('align-right', 'right', 'Align column right')
+    const alignLeftBtn = makeAlignButton('align-left', 'left', 'table.alignLeft')
+    const alignCenterBtn = makeAlignButton('align-center', 'center', 'table.alignCenter')
+    const alignRightBtn = makeAlignButton('align-right', 'right', 'table.alignRight')
 
     const deleteColBtn = createControlButton(
       'delete',
-      'Delete column',
+      'table.deleteCol',
       () => {
         const col = controller.activeCol
         runStructuralAction(
@@ -1200,6 +1632,34 @@ export class TableWidget extends WidgetType {
     deleteColBtn.addEventListener('mouseenter', () => previewDangerColumn(controller.activeCol))
     deleteColBtn.addEventListener('mouseleave', clearDangerPreview)
 
+    const copyTableBtn = createControlButton('copy', 'table.copyTable', () => {
+      const payload = serializeTableRect(
+        controller.parsed,
+        0,
+        controller.parsed.rows.length,
+        0,
+        controller.parsed.colCount - 1,
+        getPendingSnapshot()
+      )
+      void writeClipboardPayload(payload, 'formatted').then((res) => {
+        notifyCopied(res.ok ? (res.plainFallback ? 'plain-fallback' : 'copied') : 'failed')
+      })
+    })
+
+    const copyTableMdBtn = createControlButton('copy-md', 'table.copyAsMarkdown', () => {
+      const payload = serializeTableRect(
+        controller.parsed,
+        0,
+        controller.parsed.rows.length,
+        0,
+        controller.parsed.colCount - 1,
+        getPendingSnapshot()
+      )
+      void writeClipboardPayload(payload, 'markdown').then((res) => {
+        notifyCopied(res.ok ? 'copied' : 'failed')
+      })
+    })
+
     topBar.append(
       insertColLeftBtn,
       insertColRightBtn,
@@ -1208,6 +1668,9 @@ export class TableWidget extends WidgetType {
       alignCenterBtn,
       alignRightBtn,
       createSeparator(),
+      copyTableBtn,
+      copyTableMdBtn,
+      createSeparator(),
       deleteColBtn
     )
 
@@ -1215,9 +1678,9 @@ export class TableWidget extends WidgetType {
     const leftBar = document.createElement('div')
     leftBar.className = 'cm-live-table-bar cm-live-table-bar-left'
     leftBar.setAttribute('role', 'toolbar')
-    leftBar.setAttribute('aria-label', 'Row controls')
+    registerLocalized(leftBar, 'table.rowControls', false)
 
-    const insertRowAboveBtn = createControlButton('row-above', 'Insert row above', () => {
+    const insertRowAboveBtn = createControlButton('row-above', 'table.insertRowAbove', () => {
       const targetRow = controller.activeRow
       if (targetRow < 1) return
       runStructuralAction(
@@ -1235,7 +1698,7 @@ export class TableWidget extends WidgetType {
 
     const deleteRowBtn = createControlButton(
       'delete',
-      'Delete row',
+      'table.deleteRow',
       () => {
         const targetRow = controller.activeRow
         if (targetRow < 1) return
@@ -1261,7 +1724,7 @@ export class TableWidget extends WidgetType {
     deleteRowBtn.addEventListener('mouseenter', () => previewDangerRow(controller.activeRow))
     deleteRowBtn.addEventListener('mouseleave', clearDangerPreview)
 
-    const insertRowBelowBtn = createControlButton('row-below', 'Insert row below', () => {
+    const insertRowBelowBtn = createControlButton('row-below', 'table.insertRowBelow', () => {
       const targetRow = controller.activeRow + 1
       runStructuralAction(
         (parsed, snap) => {
@@ -1276,12 +1739,27 @@ export class TableWidget extends WidgetType {
       )
     })
 
-    leftBar.append(insertRowAboveBtn, deleteRowBtn, insertRowBelowBtn)
+    const copyRowBtn = createControlButton('copy', 'table.copyRow', () => {
+      const targetRow = controller.activeRow
+      const payload = serializeTableRect(
+        controller.parsed,
+        targetRow,
+        targetRow,
+        0,
+        controller.parsed.colCount - 1,
+        getPendingSnapshot()
+      )
+      void writeClipboardPayload(payload, 'formatted').then((res) => {
+        notifyCopied(res.ok ? (res.plainFallback ? 'plain-fallback' : 'copied') : 'failed')
+      })
+    })
+
+    leftBar.append(insertRowAboveBtn, copyRowBtn, deleteRowBtn, insertRowBelowBtn)
 
     // Right edge quick "+" button: append column at end of table
     const addColEndBtn = createControlButton(
       'plus',
-      'Add column',
+      'table.addCol',
       () => {
         runStructuralAction(
           (parsed, snap) => {
@@ -1297,7 +1775,7 @@ export class TableWidget extends WidgetType {
     // Bottom edge quick "+" button: append row at end of table
     const addRowEndBtn = createControlButton(
       'plus',
-      'Add row',
+      'table.addRow',
       () => {
         runStructuralAction(
           (parsed, snap) => {
@@ -1379,6 +1857,8 @@ export class TableWidget extends WidgetType {
     let destroyed = false
     controller.cleanup = () => {
       destroyed = true
+      controller.clearCellSelection()
+      viewControllers.get(view)?.delete(controller)
       controller.editing?.detach()
       scrollBox.removeEventListener('scroll', onScroll)
       wrap.removeEventListener('mouseenter', onWrapEnter)
@@ -1411,13 +1891,22 @@ export class TableWidget extends WidgetType {
     return wrap
   }
 
-  ignoreEvent() {
+  ignoreEvent(event?: Event) {
+    if (!event) return true
+    if (event.type === 'copy' || event.type === 'contextmenu') {
+      const target = event.target as HTMLElement | null
+      if (target && typeof target.closest === 'function' && target.closest('.cm-live-cell-input')) {
+        return true
+      }
+      return false
+    }
     return true
   }
 }
 
 function buildTableDecorations(state: EditorState): DecorationSet {
   const builder = new RangeSetBuilder<Decoration>()
+  const locale = state.facet(editorLocaleFacet)
   syntaxTree(state).iterate({
     enter(node) {
       if (node.name !== 'Table') return
@@ -1428,7 +1917,7 @@ function buildTableDecorations(state: EditorState): DecorationSet {
         node.from,
         node.to,
         Decoration.replace({
-          widget: new TableWidget(source, node.from, node.to, searchMatches),
+          widget: new TableWidget(source, node.from, node.to, searchMatches, locale),
           block: true,
         })
       )
@@ -1446,6 +1935,7 @@ export const tablePreviewField = StateField.define<DecorationSet>({
     if (
       tr.docChanged ||
       syntaxTree(tr.state) !== syntaxTree(tr.startState) ||
+      tr.state.facet(editorLocaleFacet) !== tr.startState.facet(editorLocaleFacet) ||
       searchHighlightsChanged(tr.startState, tr.state, tr.selection != null)
     ) {
       return buildTableDecorations(tr.state)
@@ -1511,6 +2001,11 @@ export const tablePreviewTheme = EditorView.baseTheme({
     outlineOffset: '-2px',
     backgroundColor: 'var(--bg-active)',
   },
+  '.cm-live-table .cm-live-cell-selected': {
+    backgroundColor: 'var(--accent-soft) !important',
+    outline: '1px solid var(--accent)',
+    outlineOffset: '-1px',
+  },
   '.cm-live-table .cm-live-cell-input': {
     display: 'block',
     width: '100%',
@@ -1566,7 +2061,7 @@ export const tablePreviewTheme = EditorView.baseTheme({
     transition: 'opacity 0.14s ease, border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease',
     userSelect: 'none',
   },
-  '.cm-live-table-wrap:hover .cm-live-table-bar, .cm-live-table-wrap:hover .cm-live-table-edge-add, .cm-live-table-wrap.cm-live-table-editing .cm-live-table-bar, .cm-live-table-wrap.cm-live-table-editing .cm-live-table-edge-add':
+  '.cm-live-table-wrap:hover .cm-live-table-bar, .cm-live-table-wrap:hover .cm-live-table-edge-add, .cm-live-table-wrap:focus-within .cm-live-table-bar, .cm-live-table-wrap:focus-within .cm-live-table-edge-add, .cm-live-table-wrap.cm-live-table-editing .cm-live-table-bar, .cm-live-table-wrap.cm-live-table-editing .cm-live-table-edge-add':
     {
       opacity: '1',
       pointerEvents: 'auto',

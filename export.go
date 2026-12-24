@@ -163,12 +163,13 @@ func (s *WorkspaceService) ExportNote(req ExportRequest) (ExportResult, error) {
 		} else {
 			s.mu.RLock()
 			app := s.app
+			loc := getLocaleStrings(s.locale)
 			s.mu.RUnlock()
 			if app == nil {
-				return ExportResult{}, errors.New("application not initialized")
+				return ExportResult{}, errors.New("[ERR_APP_NOT_READY]: application not initialized")
 			}
 			selected, derr := app.Dialog.SaveFile().
-				SetMessage("Export as " + spec.Label).
+				SetMessage(loc.exportAsPrefix + spec.Label).
 				SetDirectory(sourceDir).
 				SetFilename(defaultFilename).
 				AddFilter(spec.FilterName, spec.FilterPattern).

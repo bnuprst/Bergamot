@@ -128,6 +128,12 @@ type WorkspaceService struct {
 	notes           map[string]*indexedNote
 	watcher               *fsnotify.Watcher
 	stopWatch             chan struct{}
+	watcherError          string
+	locale                string
+	watchDebounce         time.Duration
+	watchMaxWait          time.Duration
+	onChange              func(reason string)
+	onWatcherError        func(errMsg string)
 	discarding            atomic.Bool
 	reindexRetryScheduled atomic.Bool
 	skipConfig            bool // Used in tests to avoid touching user config
@@ -228,6 +234,20 @@ func (s *WorkspaceService) SetApp(app *application.App) {
 	s.mu.Unlock()
 }
 
+// SetLocale sets the active UI locale ("en", "uk", or "pl") for native dialogs and messages.
+func (s *WorkspaceService) SetLocale(locale string) {
+	s.mu.Lock()
+	s.locale = normalizeLocale(locale)
+	s.mu.Unlock()
+}
+
+// GetLocale returns the currently active UI locale.
+func (s *WorkspaceService) GetLocale() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return normalizeLocale(s.locale)
+}
+
 // SetDiscarding marks the workspace as discarding unsaved changes during shutdown,
 // preventing late unload SaveFile calls from writing to disk.
 func (s *WorkspaceService) SetDiscarding(discarding bool) {
@@ -308,13 +328,14 @@ func isDialogCancelled(err error) bool {
 func (s *WorkspaceService) PickWorkspace() (string, error) {
 	s.mu.RLock()
 	app := s.app
+	loc := getLocaleStrings(s.locale)
 	s.mu.RUnlock()
 	if app == nil {
-		return "", errors.New("application not initialized")
+		return "", errors.New("[ERR_APP_NOT_READY]: application not initialized")
 	}
 
 	selected, err := app.Dialog.OpenFile().
-		SetTitle("Add Markdown Workspace").
+		SetTitle(loc.pickWorkspaceTitle).
 		CanChooseDirectories(true).
 		CanChooseFiles(false).
 		CanCreateDirectories(true).
@@ -335,17 +356,18 @@ func (s *WorkspaceService) PickWorkspace() (string, error) {
 func (s *WorkspaceService) PickFiles() ([]string, error) {
 	s.mu.RLock()
 	app := s.app
+	loc := getLocaleStrings(s.locale)
 	s.mu.RUnlock()
 	if app == nil {
-		return nil, errors.New("application not initialized")
+		return nil, errors.New("[ERR_APP_NOT_READY]: application not initialized")
 	}
 
 	selected, err := app.Dialog.OpenFile().
-		SetTitle("Open Markdown File").
+		SetTitle(loc.pickFilesTitle).
 		CanChooseFiles(true).
 		CanChooseDirectories(false).
-		AddFilter("Markdown Files (*.md, *.markdown, *.mdx)", "*.md;*.markdown;*.mdx").
-		AddFilter("All Files (*.*)", "*.*").
+		AddFilter(loc.filterMarkdown, "*.md;*.markdown;*.mdx").
+		AddFilter(loc.filterAllFiles, "*.*").
 		PromptForMultipleSelection()
 	if err != nil {
 		if isDialogCancelled(err) {
@@ -1379,7 +1401,7 @@ func (s *WorkspaceService) resolvePath(targetPath string) (string, string, strin
 		}
 	}
 
-	return "", "", "", false, errors.New("path is outside open workspaces and open files")
+	return "", "", "", false, errors.New("[ERR_OUTSIDE_WORKSPACE]: path is outside open workspaces and open files")
 }
 
 func (s *WorkspaceService) pruneNotesOutsideSourcesLocked() {
@@ -1507,6 +1529,79 @@ func buildIndexSnapshot(workspaces, openFiles []string, openFileTargets map[stri
 	return fresh
 }
 
+// CloseWatcher stops the active filesystem watcher, if any.
+func (s *WorkspaceService) CloseWatcher() {
+	s.mu.Lock()
+	if s.stopWatch != nil {
+		close(s.stopWatch)
+		s.stopWatch = nil
+	}
+	if s.watcher != nil {
+		_ = s.watcher.Close()
+		s.watcher = nil
+	}
+	s.mu.Unlock()
+}
+
+// GetWatcherError returns the last filesystem watcher error, or an empty string if healthy.
+func (s *WorkspaceService) GetWatcherError() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.watcherError
+}
+
+// RefreshWorkspace rebuilds filesystem watches, reindexes all workspaces and open files,
+// and emits a workspace:changed event.
+func (s *WorkspaceService) RefreshWorkspace() error {
+	s.mu.Lock()
+	s.indexEpoch++
+	s.mu.Unlock()
+	if err := s.reindex(); err != nil {
+		return err
+	}
+	s.syncWatcher()
+	s.emitChanged("refresh")
+	return nil
+}
+
+func (s *WorkspaceService) recordWatcherError(errMsg string) {
+	s.mu.Lock()
+	changed := s.watcherError != errMsg
+	s.watcherError = errMsg
+	app := s.app
+	cb := s.onWatcherError
+	s.mu.Unlock()
+	if changed {
+		if app != nil {
+			app.Event.Emit("workspace:watcher-error", errMsg)
+		}
+		if cb != nil {
+			cb(errMsg)
+		}
+	}
+}
+
+func watchDirKey(dir string) string {
+	key := filepath.Clean(dir)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func hasIgnoredSegmentWithin(wsRootOS, targetOS string) bool {
+	rel, err := filepath.Rel(wsRootOS, targetOS)
+	if err != nil || rel == "." {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg != "" && seg != "." && shouldIgnoreName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *WorkspaceService) syncWatcher() {
 	s.mu.Lock()
 	if s.stopWatch != nil {
@@ -1520,15 +1615,25 @@ func (s *WorkspaceService) syncWatcher() {
 
 	workspaces := append([]string(nil), s.workspaces...)
 	openFiles := append([]string(nil), s.openFiles...)
+	debounce := s.watchDebounce
+	if debounce <= 0 {
+		debounce = 250 * time.Millisecond
+	}
+	maxWait := s.watchMaxWait
+	if maxWait <= 0 {
+		maxWait = 1500 * time.Millisecond
+	}
 
 	if len(workspaces) == 0 && len(openFiles) == 0 {
 		s.mu.Unlock()
+		s.recordWatcherError("")
 		return
 	}
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		s.mu.Unlock()
+		s.recordWatcherError(fmt.Sprintf("filesystem watcher unavailable: %v", err))
 		return
 	}
 	stopCh := make(chan struct{})
@@ -1537,58 +1642,140 @@ func (s *WorkspaceService) syncWatcher() {
 	s.mu.Unlock()
 
 	watchedDirs := make(map[string]struct{})
-	addWatchDir := func(dir string) {
-		key := filepath.Clean(dir)
-		if runtime.GOOS == "windows" {
-			key = strings.ToLower(key)
-		}
+	var firstAddErr string
+	addWatchDir := func(dir string) bool {
+		key := watchDirKey(dir)
 		if _, exists := watchedDirs[key]; exists {
-			return
+			return true
 		}
 		if err := watcher.Add(dir); err == nil {
 			watchedDirs[key] = struct{}{}
+			return true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			msg := fmt.Sprintf("failed to watch %s: %v", filepath.ToSlash(dir), err)
+			if firstAddErr == "" {
+				firstAddErr = msg
+			}
+			s.recordWatcherError(msg)
+			return false
+		}
+		return true
+	}
+
+	addWatchTree := func(wsRootOS, startDir string) bool {
+		allOK := true
+		_ = filepath.WalkDir(startDir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					msg := fmt.Sprintf("failed to scan %s: %v", filepath.ToSlash(path), err)
+					if firstAddErr == "" {
+						firstAddErr = msg
+					}
+					s.recordWatcherError(msg)
+					allOK = false
+				}
+				return nil
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			if path != wsRootOS && shouldIgnoreName(d.Name()) {
+				return filepath.SkipDir
+			}
+			if !addWatchDir(path) {
+				allOK = false
+			}
+			return nil
+		})
+		return allOK
+	}
+
+	removeWatchedSubtree := func(targetOS string) {
+		prefix := watchDirKey(targetOS)
+		sep := string(os.PathSeparator)
+		for k := range watchedDirs {
+			if k == prefix || strings.HasPrefix(k, prefix+sep) {
+				delete(watchedDirs, k)
+			}
 		}
 	}
 
 	for _, ws := range workspaces {
 		rootOS := osPath(ws)
-		_ = filepath.WalkDir(rootOS, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || !d.IsDir() {
-				return nil
-			}
-			if path != rootOS && shouldIgnoreName(d.Name()) {
-				return filepath.SkipDir
-			}
-			addWatchDir(path)
-			return nil
-		})
+		addWatchTree(rootOS, rootOS)
 	}
 
 	for _, f := range openFiles {
 		addWatchDir(filepath.Dir(osPath(f)))
 	}
 
+	if firstAddErr == "" {
+		s.recordWatcherError("")
+	}
+
 	go func() {
-		var timer *time.Timer
-		var timerC <-chan time.Time
+		var quietTimer *time.Timer
+		var quietC <-chan time.Time
+		var maxTimer *time.Timer
+		var maxC <-chan time.Time
+		clearErrorOnRescan := false
+
+		stopTimers := func() {
+			if quietTimer != nil {
+				quietTimer.Stop()
+				quietTimer = nil
+			}
+			quietC = nil
+			if maxTimer != nil {
+				maxTimer.Stop()
+				maxTimer = nil
+			}
+			maxC = nil
+		}
+
+		scheduleRescan := func() {
+			if quietTimer != nil {
+				quietTimer.Stop()
+			}
+			quietTimer = time.NewTimer(debounce)
+			quietC = quietTimer.C
+			if maxTimer == nil {
+				maxTimer = time.NewTimer(maxWait)
+				maxC = maxTimer.C
+			}
+		}
+
+		runRescan := func() {
+			shouldClear := clearErrorOnRescan
+			clearErrorOnRescan = false
+			stopTimers()
+			if err := s.reindex(); err == nil {
+				if shouldClear {
+					s.recordWatcherError("")
+				}
+				s.emitChanged("fs")
+			}
+		}
 
 		for {
 			select {
 			case <-stopCh:
-				if timer != nil {
-					timer.Stop()
-				}
+				stopTimers()
 				return
 			case ev, ok := <-watcher.Events:
 				if !ok {
+					stopTimers()
 					return
 				}
 				relevant := false
-				inWorkspace := false
+				matchedWsOS := ""
 				for _, ws := range workspaces {
-					if isPathWithin(osPath(ws), ev.Name) {
-						relevant = true
-						inWorkspace = true
+					wsOS := osPath(ws)
+					if isPathWithin(wsOS, ev.Name) {
+						if !hasIgnoredSegmentWithin(wsOS, ev.Name) {
+							relevant = true
+							matchedWsOS = wsOS
+						}
 						break
 					}
 				}
@@ -1604,24 +1791,47 @@ func (s *WorkspaceService) syncWatcher() {
 				if !relevant {
 					continue
 				}
-				if inWorkspace && ev.Has(fsnotify.Create) {
-					if info, err := os.Stat(ev.Name); err == nil && info.IsDir() && !shouldIgnoreName(info.Name()) {
-						_ = watcher.Add(ev.Name)
+				if matchedWsOS != "" {
+					if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
+						removeWatchedSubtree(ev.Name)
+					}
+					if ev.Has(fsnotify.Create) {
+						if info, err := os.Stat(ev.Name); err == nil && info.IsDir() && !hasIgnoredSegmentWithin(matchedWsOS, ev.Name) {
+							if !addWatchTree(matchedWsOS, ev.Name) {
+								clearErrorOnRescan = false
+							}
+						}
 					}
 				}
-				if timer != nil {
-					timer.Stop()
-				}
-				timer = time.NewTimer(250 * time.Millisecond)
-				timerC = timer.C
-			case <-timerC:
-				timerC = nil
-				if err := s.reindex(); err == nil {
-					s.emitChanged("fs")
-				}
-			case _, ok := <-watcher.Errors:
+				scheduleRescan()
+			case <-quietC:
+				runRescan()
+			case <-maxC:
+				runRescan()
+			case watchErr, ok := <-watcher.Errors:
 				if !ok {
+					stopTimers()
 					return
+				}
+				if watchErr != nil {
+					s.recordWatcherError(fmt.Sprintf("filesystem watcher error: %v", watchErr))
+					// Recover automatically from overflow or transient watcher errors:
+					// clear cached registrations so missing or invalidated watches are re-added.
+					clear(watchedDirs)
+					recoveredWatches := true
+					for _, ws := range workspaces {
+						rootOS := osPath(ws)
+						if !addWatchTree(rootOS, rootOS) {
+							recoveredWatches = false
+						}
+					}
+					for _, f := range openFiles {
+						if !addWatchDir(filepath.Dir(osPath(f))) {
+							recoveredWatches = false
+						}
+					}
+					clearErrorOnRescan = recoveredWatches
+					scheduleRescan()
 				}
 			}
 		}
@@ -1631,9 +1841,13 @@ func (s *WorkspaceService) syncWatcher() {
 func (s *WorkspaceService) emitChanged(reason string) {
 	s.mu.RLock()
 	app := s.app
+	cb := s.onChange
 	s.mu.RUnlock()
 	if app != nil {
 		app.Event.Emit("workspace:changed", reason)
+	}
+	if cb != nil {
+		cb(reason)
 	}
 }
 
@@ -1833,10 +2047,10 @@ func buildSnippet(content, contentLower string, tokens []string) string {
 
 func validateTextContent(raw []byte) error {
 	if bytes.IndexByte(raw, 0) >= 0 {
-		return errors.New("binary files are not supported")
+		return errors.New("[ERR_BINARY_FILE]: binary files are not supported")
 	}
 	if !utf8.Valid(raw) {
-		return errors.New("file is not valid UTF-8 text")
+		return errors.New("[ERR_INVALID_UTF8]: file is not valid UTF-8 text")
 	}
 	return nil
 }

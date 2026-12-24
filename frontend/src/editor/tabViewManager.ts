@@ -1,3 +1,5 @@
+import type { LanguageCode } from '../settings.ts'
+
 export interface TabEditorConfig {
   theme: 'dark' | 'light'
   wysiwyg: boolean
@@ -5,6 +7,7 @@ export interface TabEditorConfig {
   lineWrapping: boolean
   showLineNumbersInSource: boolean
   readOnly: boolean
+  language?: LanguageCode
 }
 
 export interface TabPaneElementLike {

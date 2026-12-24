@@ -2,13 +2,22 @@
 import { computed } from 'vue'
 import type { FileNode } from '../../bindings/bergamot/models'
 import { pathKey, samePath } from '../pathUtils'
+import type { LanguageCode, WorktreeLabelMode } from '../settings'
+import { getWorktreeItemLabel, getWorktreeItemTooltip } from '../worktreeLabel'
+import { translate, type MessageKey } from '../i18n'
 
 const props = defineProps<{
   node: FileNode
   activePath: string
   collapsedFolders: ReadonlySet<string>
+  worktreeLabel: WorktreeLabelMode
+  language: LanguageCode
   depth?: number
 }>()
+
+function t(key: MessageKey): string {
+  return translate(props.language, key)
+}
 
 const emit = defineEmits<{
   (e: 'select', path: string): void
@@ -20,6 +29,8 @@ const emit = defineEmits<{
 
 const expanded = computed(() => !props.collapsedFolders.has(pathKey(props.node.path)))
 const level = computed(() => props.depth ?? 0)
+const displayLabel = computed(() => getWorktreeItemLabel(props.node, props.worktreeLabel))
+const displayTooltip = computed(() => getWorktreeItemTooltip(props.node, props.worktreeLabel))
 
 function onClick() {
   if (props.node.isDir) {
@@ -39,14 +50,14 @@ function onClick() {
       @click="onClick"
     >
       <span class="icon">{{ node.isDir ? (expanded ? '▾' : '▸') : '•' }}</span>
-      <span class="label" :title="node.path">
-        {{ node.isDir ? node.name : (node.title || node.name) }}
+      <span class="label" :title="displayTooltip">
+        {{ displayLabel }}
       </span>
       <div class="row-actions" @click.stop>
         <button
           v-if="node.isDir"
           class="mini-btn"
-          title="New note in folder"
+          :title="t('tree.newNoteInFolder')"
           @click="emit('create-in', node.path)"
         >
           +
@@ -54,14 +65,14 @@ function onClick() {
         <template v-else>
           <button
             class="mini-btn"
-            title="Rename"
+            :title="t('tree.rename')"
             @click="emit('rename', node.path, node.name)"
           >
             ✎
           </button>
           <button
             class="mini-btn danger"
-            title="Delete"
+            :title="t('tree.delete')"
             @click="emit('delete', node.path)"
           >
             ×
@@ -77,6 +88,8 @@ function onClick() {
         :node="child"
         :active-path="activePath"
         :collapsed-folders="collapsedFolders"
+        :worktree-label="worktreeLabel"
+        :language="language"
         :depth="level + 1"
         @select="emit('select', $event)"
         @toggle-dir="emit('toggle-dir', $event)"

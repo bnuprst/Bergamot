@@ -10,6 +10,13 @@ import { computeMinimalChange, externalSyncAnnotation } from '../editor/external
 import { livePreviewExtension } from '../editor/livePreview'
 import { liveFormattingKeymap } from '../editor/formatting'
 import {
+  editorClipboardNotifyFacet,
+  editorLocaleFacet,
+  type ClipboardCopyOutcome,
+} from '../editor/tableWidget'
+import { getCodeMirrorPhrases } from '../i18n'
+import type { LanguageCode } from '../settings'
+import {
   TabViewPool,
   type TabEditorConfig,
   type TabEditorEntry,
@@ -25,11 +32,13 @@ const props = defineProps<{
   lineWrapping?: boolean
   showLineNumbersInSource?: boolean
   readOnly?: boolean
+  language?: LanguageCode
 }>()
 
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string, docKey: string): void
   (e: 'save'): void
+  (e: 'copied', outcome: ClipboardCopyOutcome): void
 }>()
 
 const hostRef = ref<HTMLElement | null>(null)
@@ -39,6 +48,7 @@ const modeCompartment = new Compartment()
 const fontSizeCompartment = new Compartment()
 const lineWrappingCompartment = new Compartment()
 const readOnlyCompartment = new Compartment()
+const languageCompartment = new Compartment()
 let suppressExternal = false
 
 const baseTheme = EditorView.theme({
@@ -115,6 +125,17 @@ function effectiveShowLineNumbersInSource(): boolean {
   return props.showLineNumbersInSource !== false
 }
 
+function effectiveLanguage(): LanguageCode {
+  return props.language ?? 'en'
+}
+
+function languageExtension(language: LanguageCode) {
+  return [
+    EditorState.phrases.of(getCodeMirrorPhrases(language)),
+    editorLocaleFacet.of(language),
+  ]
+}
+
 function readOnlyExtension(readOnly: boolean) {
   return [EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]
 }
@@ -127,6 +148,7 @@ function currentConfig(): TabEditorConfig {
     lineWrapping: effectiveLineWrapping(),
     showLineNumbersInSource: effectiveShowLineNumbersInSource(),
     readOnly: props.readOnly === true,
+    language: effectiveLanguage(),
   }
 }
 
@@ -142,6 +164,8 @@ function createEditorState(docKey: string, doc: string, config: TabEditorConfig)
       themeCompartment.of(themeExtension(config.theme)),
       modeCompartment.of(modeExtension(config.wysiwyg, config.showLineNumbersInSource)),
       readOnlyCompartment.of(readOnlyExtension(config.readOnly)),
+      languageCompartment.of(languageExtension(config.language ?? 'en')),
+      editorClipboardNotifyFacet.of((outcome) => emit('copied', outcome)),
       keymap.of([
         {
           key: 'Mod-s',
@@ -201,6 +225,9 @@ function reconfigureEntry(
   }
   if (entry.config.readOnly !== next.readOnly) {
     effects.push(readOnlyCompartment.reconfigure(readOnlyExtension(next.readOnly)))
+  }
+  if ((entry.config.language ?? 'en') !== (next.language ?? 'en')) {
+    effects.push(languageCompartment.reconfigure(languageExtension(next.language ?? 'en')))
   }
   if (effects.length > 0) {
     entry.view.dispatch({ effects })
@@ -319,6 +346,18 @@ watch(
       effects: readOnlyCompartment.reconfigure(readOnlyExtension(nextReadOnly)),
     })
     active.config.readOnly = nextReadOnly
+  }
+)
+
+watch(
+  () => effectiveLanguage(),
+  (nextLang) => {
+    const active = tabViews.getActiveEntry()
+    if (!active) return
+    active.view.dispatch({
+      effects: languageCompartment.reconfigure(languageExtension(nextLang)),
+    })
+    active.config.language = nextLang
   }
 )
 </script>

@@ -945,3 +945,330 @@ func TestSaveFileCheckedReportsConflictWhenFileDeletedExternally(t *testing.T) {
 		t.Fatalf("expected recreated content on disk, got %q", string(raw))
 	}
 }
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+}
+
+func TestWatcherExternalFileMutationsAndAtomicReplace(t *testing.T) {
+	root := t.TempDir()
+	svc := newTestWorkspaceService(root)
+	svc.watchDebounce = 60 * time.Millisecond
+	svc.watchMaxWait = 300 * time.Millisecond
+	defer svc.CloseWatcher()
+
+	if err := svc.reindex(); err != nil {
+		t.Fatal(err)
+	}
+	svc.syncWatcher()
+
+	// 1. External add
+	notePath := filepath.Join(root, "alpha.md")
+	if err := os.WriteFile(notePath, []byte("# Alpha\nInitial #tag1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "external add indexed", func() bool {
+		hits := svc.Search("Initial", "tag1")
+		return len(hits) == 1 && hits[0].Title == "Alpha"
+	})
+
+	// 2. External edit
+	if err := os.WriteFile(notePath, []byte("# Alpha Edited\nUpdated body #tag2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "external edit indexed", func() bool {
+		hits := svc.Search("Updated body", "tag2")
+		return len(hits) == 1 && hits[0].Title == "Alpha Edited"
+	})
+
+	// 3. Atomic replacement (write temp file + rename over target)
+	tmpPath := filepath.Join(root, ".alpha.md.tmp")
+	if err := os.WriteFile(tmpPath, []byte("# Alpha Atomic\nReplaced atomically #atomic"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpPath, notePath); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "atomic replace indexed", func() bool {
+		hits := svc.Search("Replaced atomically", "atomic")
+		return len(hits) == 1 && hits[0].Title == "Alpha Atomic"
+	})
+
+	// 4. External rename
+	renamedPath := filepath.Join(root, "beta.md")
+	if err := os.Rename(notePath, renamedPath); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "external rename indexed", func() bool {
+		hits := svc.Search("Replaced atomically", "atomic")
+		return len(hits) == 1 && hits[0].Name == "beta.md"
+	})
+
+	// 5. Move between folders
+	subDir := filepath.Join(root, "archive")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	movedPath := filepath.Join(subDir, "beta.md")
+	if err := os.Rename(renamedPath, movedPath); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "external move between folders indexed", func() bool {
+		hits := svc.Search("Replaced atomically", "atomic")
+		return len(hits) == 1 && hits[0].RelPath == "archive/beta.md"
+	})
+
+	// 6. External delete
+	if err := os.Remove(movedPath); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "external delete removed from index", func() bool {
+		return len(svc.Search("Replaced atomically", "")) == 0
+	})
+}
+
+func TestWatcherSwitchWorkspacesAndDuplicateFilenames(t *testing.T) {
+	ws1 := t.TempDir()
+	ws2 := t.TempDir()
+	ws3 := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(ws1, "notes.md"), []byte("# WS1 Notes\nFirst workspace"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws2, "notes.md"), []byte("# WS2 Notes\nSecond workspace"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService()
+	svc.watchDebounce = 60 * time.Millisecond
+	svc.watchMaxWait = 300 * time.Millisecond
+	defer svc.CloseWatcher()
+
+	if _, err := svc.AddWorkspace(ws1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddWorkspace(ws2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both workspaces have notes.md; editing ws2/notes.md externally should update only ws2's entry.
+	if err := os.WriteFile(filepath.Join(ws2, "notes.md"), []byte("# WS2 Updated\nSecond workspace updated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "duplicate filename edit in ws2", func() bool {
+		h1 := svc.Search("First workspace", "")
+		h2 := svc.Search("Second workspace updated", "")
+		return len(h1) == 1 && h1[0].Title == "WS1 Notes" && len(h2) == 1 && h2[0].Title == "WS2 Updated"
+	})
+
+	// Switch to ws3 and verify external changes in ws3 are watched while ws1 is no longer indexed.
+	if err := svc.SetWorkspace(ws3); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws3, "fresh.md"), []byte("# Fresh\nIn ws3"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "switched workspace ws3 external add", func() bool {
+		h3 := svc.Search("In ws3", "")
+		h1 := svc.Search("First workspace", "")
+		return len(h3) == 1 && len(h1) == 0
+	})
+}
+
+func TestWatcherIncomingPopulatedSubtreeRecursiveWatch(t *testing.T) {
+	ws := t.TempDir()
+	staging := t.TempDir()
+
+	// Prepare a populated nested folder outside the workspace, plus an ignored folder inside it.
+	incoming := filepath.Join(staging, "imported")
+	deepDir := filepath.Join(incoming, "level1", "level2")
+	ignoredDir := filepath.Join(incoming, ".hidden")
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ignoredDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepDir, "deep.md"), []byte("# Deep Initial\nNested content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ignoredDir, "secret.md"), []byte("# Secret\nIgnored content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := newTestWorkspaceService(ws)
+	svc.watchDebounce = 60 * time.Millisecond
+	svc.watchMaxWait = 300 * time.Millisecond
+	defer svc.CloseWatcher()
+
+	if err := svc.reindex(); err != nil {
+		t.Fatal(err)
+	}
+	svc.syncWatcher()
+
+	// Move populated folder into workspace.
+	destDir := filepath.Join(ws, "imported")
+	if err := os.Rename(incoming, destDir); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "incoming subtree indexed", func() bool {
+		hits := svc.Search("Nested content", "")
+		ignored := svc.Search("Ignored content", "")
+		return len(hits) == 1 && hits[0].Title == "Deep Initial" && len(ignored) == 0
+	})
+
+	// Now edit the deeply nested file; recursive watch registration must pick this up.
+	deepFile := filepath.Join(destDir, "level1", "level2", "deep.md")
+	if err := os.WriteFile(deepFile, []byte("# Deep Updated\nAfter subtree move"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 4*time.Second, "deeply nested edit after subtree move", func() bool {
+		hits := svc.Search("After subtree move", "")
+		return len(hits) == 1 && hits[0].Title == "Deep Updated"
+	})
+}
+
+func TestWatcherSustainedImportBoundedByMaxWait(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestWorkspaceService(ws)
+	svc.watchDebounce = 200 * time.Millisecond
+	svc.watchMaxWait = 350 * time.Millisecond
+	defer svc.CloseWatcher()
+
+	fsChanges := make(chan string, 16)
+	svc.onChange = func(reason string) {
+		select {
+		case fsChanges <- reason:
+		default:
+		}
+	}
+
+	if err := svc.reindex(); err != nil {
+		t.Fatal(err)
+	}
+	svc.syncWatcher()
+
+	// Continuously write files every 50ms (< watchDebounce 200ms) for ~700ms.
+	// Without watchMaxWait, the quiet timer would keep resetting and never fire during the burst.
+	start := time.Now()
+	doneWriting := make(chan struct{})
+	go func() {
+		defer close(doneWriting)
+		for i := 0; i < 14; i++ {
+			name := filepath.Join(ws, "burst-"+time.Now().Format("150405.000000")+".md")
+			_ = os.WriteFile(name, []byte("# Burst\nContinuous write"), 0o644)
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
+
+	select {
+	case reason := <-fsChanges:
+		if reason != "fs" {
+			t.Fatalf("expected fs change reason, got %q", reason)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("expected bounded refresh during sustained import, took %v", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for maxWait refresh during sustained import")
+	}
+	<-doneWriting
+}
+
+func TestRefreshWorkspaceRebuildsWatchesAndClearsError(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestWorkspaceService(ws)
+	svc.watchDebounce = 60 * time.Millisecond
+	defer svc.CloseWatcher()
+
+	reasons := make(chan string, 4)
+	svc.onChange = func(reason string) {
+		reasons <- reason
+	}
+
+	svc.recordWatcherError("simulated watcher failure")
+	if got := svc.GetWatcherError(); got == "" {
+		t.Fatal("expected watcher error to be recorded")
+	}
+
+	if err := os.WriteFile(filepath.Join(ws, "recovered.md"), []byte("# Recovered\nBody"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RefreshWorkspace(); err != nil {
+		t.Fatalf("RefreshWorkspace failed: %v", err)
+	}
+	if got := svc.GetWatcherError(); got != "" {
+		t.Fatalf("expected watcher error to clear after RefreshWorkspace, got %q", got)
+	}
+	if hits := svc.Search("Recovered", ""); len(hits) != 1 {
+		t.Fatalf("expected recovered note to be indexed, got %d hits", len(hits))
+	}
+	select {
+	case reason := <-reasons:
+		if reason != "refresh" {
+			t.Fatalf("expected refresh reason, got %q", reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected refresh change event")
+	}
+}
+
+func TestWatcherAutomaticOverflowRecoveryClearsTransientError(t *testing.T) {
+	ws := t.TempDir()
+	svc := newTestWorkspaceService(ws)
+	svc.watchDebounce = 50 * time.Millisecond
+	svc.watchMaxWait = 200 * time.Millisecond
+	defer svc.CloseWatcher()
+
+	errEvents := make(chan string, 8)
+	svc.onWatcherError = func(msg string) {
+		errEvents <- msg
+	}
+
+	if err := svc.reindex(); err != nil {
+		t.Fatal(err)
+	}
+	svc.syncWatcher()
+
+	// Drain any initial state notification before injecting the error.
+	for len(errEvents) > 0 {
+		<-errEvents
+	}
+
+	// Inject a synthetic overflow error into the active watcher's Errors channel.
+	svc.mu.RLock()
+	w := svc.watcher
+	svc.mu.RUnlock()
+	if w == nil {
+		t.Fatal("expected active watcher")
+	}
+	w.Errors <- errors.New("simulated event overflow")
+
+	// 1. Assert the injected error is actually observed first.
+	select {
+	case msg := <-errEvents:
+		if msg == "" {
+			t.Fatal("expected non-empty watcher error to be observed before clearing")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for injected watcher error to be observed")
+	}
+
+	// 2. Assert automatic recovery clears the transient error after rescan.
+	select {
+	case msg := <-errEvents:
+		if msg != "" {
+			t.Fatalf("expected watcher error to clear to empty string, got %q", msg)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for transient watcher error to clear after recovery")
+	}
+}

@@ -1,9 +1,12 @@
 export type ThemeMode = 'dark' | 'light'
 export type EditingMode = 'live' | 'source'
+export type WorktreeLabelMode = 'title' | 'filename'
+export type LanguageCode = 'en' | 'uk' | 'pl'
 
 export interface AppSettings {
   theme: ThemeMode
-  language: 'en'
+  worktreeLabel: WorktreeLabelMode
+  language: LanguageCode
   defaultMode: EditingMode
   fontSize: number
   lineWrapping: boolean
@@ -29,6 +32,7 @@ export const MAX_AUTOSAVE_DELAY_MS = 60000
 
 export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
   theme: 'dark',
+  worktreeLabel: 'title',
   language: 'en',
   defaultMode: 'live',
   fontSize: 15,
@@ -40,6 +44,17 @@ export const DEFAULT_SETTINGS: Readonly<AppSettings> = Object.freeze({
 
 function normalizeTheme(value: unknown, fallback: ThemeMode): ThemeMode {
   return value === 'light' || value === 'dark' ? value : fallback
+}
+
+function normalizeWorktreeLabel(
+  value: unknown,
+  fallback: WorktreeLabelMode
+): WorktreeLabelMode {
+  return value === 'title' || value === 'filename' ? value : fallback
+}
+
+function normalizeLanguage(value: unknown, fallback: LanguageCode): LanguageCode {
+  return value === 'en' || value === 'uk' || value === 'pl' ? value : fallback
 }
 
 function normalizeEditingMode(value: unknown, fallback: EditingMode): EditingMode {
@@ -75,7 +90,8 @@ export function validateSettings(
 
   return {
     theme: normalizeTheme(obj.theme, base.theme),
-    language: 'en',
+    worktreeLabel: normalizeWorktreeLabel(obj.worktreeLabel, base.worktreeLabel),
+    language: normalizeLanguage(obj.language, base.language),
     defaultMode: normalizeEditingMode(obj.defaultMode, base.defaultMode),
     fontSize: normalizeNumber(
       obj.fontSize,

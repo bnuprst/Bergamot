@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import type { TabItem } from '../tabManager'
+import type { LanguageCode } from '../settings'
+import { translate, type MessageKey } from '../i18n'
 
 const props = defineProps<{
   tabs: TabItem[]
   activeTabId: string | null
+  language: LanguageCode
 }>()
+
+function t(key: MessageKey, params?: Record<string, string | number>): string {
+  return translate(props.language, key, params)
+}
 
 const emit = defineEmits<{
   (e: 'activate', tabId: string): void
@@ -69,7 +76,7 @@ watch(
     ref="listRef"
     class="tab-bar"
     role="tablist"
-    aria-label="Open documents"
+    :aria-label="t('tabs.openDocuments')"
     @wheel="onWheel"
   >
     <div
@@ -96,16 +103,16 @@ watch(
       <span
         v-if="tab.externalConflict"
         class="tab-indicator conflict"
-        :title="tab.externalDeleted ? 'Deleted on disk' : 'Changed on disk'"
-        aria-label="External conflict"
+        :title="tab.externalDeleted ? t('tabs.deletedOnDisk') : t('tabs.changedOnDisk')"
+        :aria-label="t('tabs.externalConflict')"
       >
         !
       </span>
       <span
         v-else-if="tab.isDirty"
         class="tab-indicator dirty"
-        title="Unsaved changes"
-        aria-label="Unsaved changes"
+        :title="t('tabs.unsavedChanges')"
+        :aria-label="t('tabs.unsavedChanges')"
       >
         ●
       </span>
@@ -113,8 +120,8 @@ watch(
       <button
         type="button"
         class="tab-close"
-        :title="`Close ${tab.note.name}`"
-        :aria-label="`Close ${tab.note.name}`"
+        :title="t('tabs.closeTab', { name: tab.note.name })"
+        :aria-label="t('tabs.closeTab', { name: tab.note.name })"
         @click.stop="emit('close', tab.id)"
       >
         ×

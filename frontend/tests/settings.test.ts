@@ -61,6 +61,7 @@ test('loadSettings migrates legacy theme and wysiwyg preferences', () => {
 test('validateSettings clamps out-of-range numbers and rejects invalid values', () => {
   const validated = validateSettings({
     theme: 'sepia',
+    worktreeLabel: 'path',
     language: 'fr',
     defaultMode: 'preview',
     fontSize: 999,
@@ -71,6 +72,7 @@ test('validateSettings clamps out-of-range numbers and rejects invalid values', 
   })
 
   assert.equal(validated.theme, DEFAULT_SETTINGS.theme)
+  assert.equal(validated.worktreeLabel, 'title')
   assert.equal(validated.language, 'en')
   assert.equal(validated.defaultMode, DEFAULT_SETTINGS.defaultMode)
   assert.equal(validated.fontSize, MAX_EDITOR_FONT_SIZE)
@@ -99,8 +101,10 @@ test('SettingsStore persists updates, notifies subscribers, and resets to defaul
     seen.push({ theme: s.theme, autosave: s.autosave })
   })
 
-  store.update({ theme: 'light', fontSize: 18, autosave: false, autosaveDelayMs: 1200 })
+  store.update({ theme: 'light', worktreeLabel: 'filename', language: 'uk', fontSize: 18, autosave: false, autosaveDelayMs: 1200 })
   assert.equal(store.getSnapshot().theme, 'light')
+  assert.equal(store.getSnapshot().worktreeLabel, 'filename')
+  assert.equal(store.getSnapshot().language, 'uk')
   assert.equal(store.getSnapshot().fontSize, 18)
   assert.equal(store.getSnapshot().autosave, false)
   assert.equal(store.getSnapshot().autosaveDelayMs, 1200)
@@ -108,14 +112,21 @@ test('SettingsStore persists updates, notifies subscribers, and resets to defaul
   // Reloading from same storage restores settings
   const reloaded = new SettingsStore(storage)
   assert.equal(reloaded.getSnapshot().theme, 'light')
+  assert.equal(reloaded.getSnapshot().worktreeLabel, 'filename')
+  assert.equal(reloaded.getSnapshot().language, 'uk')
   assert.equal(reloaded.getSnapshot().fontSize, 18)
   assert.equal(reloaded.getSnapshot().autosave, false)
   assert.equal(reloaded.getSnapshot().autosaveDelayMs, 1200)
 
+  store.update({ worktreeLabel: 'title', language: 'pl' })
+  assert.equal(new SettingsStore(storage).getSnapshot().worktreeLabel, 'title')
+  assert.equal(new SettingsStore(storage).getSnapshot().language, 'pl')
+
   store.reset()
   assert.deepEqual(store.getSnapshot(), DEFAULT_SETTINGS)
-  assert.equal(seen.length, 2)
+  assert.equal(seen.length, 3)
   assert.deepEqual(seen[0], { theme: 'light', autosave: false })
-  assert.deepEqual(seen[1], { theme: 'dark', autosave: true })
+  assert.deepEqual(seen[1], { theme: 'light', autosave: false })
+  assert.deepEqual(seen[2], { theme: 'dark', autosave: true })
   unsub()
 })

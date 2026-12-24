@@ -7,8 +7,11 @@ import {
   MIN_EDITOR_FONT_SIZE,
   type AppSettings,
   type EditingMode,
+  type LanguageCode,
   type ThemeMode,
+  type WorktreeLabelMode,
 } from '../settings'
+import { LANGUAGE_OPTIONS, translate, type MessageKey } from '../i18n'
 
 type SettingsCategory = 'general' | 'editor' | 'files'
 
@@ -53,6 +56,20 @@ function onThemeChange(e: Event) {
   emit('update', { theme: value })
 }
 
+function t(key: MessageKey): string {
+  return translate(props.settings.language, key)
+}
+
+function onWorktreeLabelChange(e: Event) {
+  const value = (e.target as HTMLSelectElement).value as WorktreeLabelMode
+  emit('update', { worktreeLabel: value })
+}
+
+function onLanguageChange(e: Event) {
+  const value = (e.target as HTMLSelectElement).value as LanguageCode
+  emit('update', { language: value })
+}
+
 function onDefaultModeChange(e: Event) {
   const value = (e.target as HTMLSelectElement).value as EditingMode
   emit('update', { defaultMode: value })
@@ -95,12 +112,12 @@ function onAutosaveDelayChange(e: Event) {
   >
     <div class="settings-card">
       <header class="settings-header">
-        <h2 id="settings-dialog-title" class="settings-title">Settings</h2>
+        <h2 id="settings-dialog-title" class="settings-title">{{ t('settings.title') }}</h2>
         <button
           type="button"
           class="close-btn"
-          title="Close (Esc)"
-          aria-label="Close settings"
+          :title="t('settings.closeTitle')"
+          :aria-label="t('settings.closeAria')"
           @click="emit('close')"
         >
           ×
@@ -108,14 +125,14 @@ function onAutosaveDelayChange(e: Event) {
       </header>
 
       <div class="settings-body">
-        <nav class="settings-nav" aria-label="Settings categories">
+        <nav class="settings-nav" :aria-label="t('settings.categoriesAria')">
           <button
             type="button"
             class="nav-item"
             :class="{ active: activeCategory === 'general' }"
             @click="activeCategory = 'general'"
           >
-            General
+            {{ t('settings.categoryGeneral') }}
           </button>
           <button
             type="button"
@@ -123,7 +140,7 @@ function onAutosaveDelayChange(e: Event) {
             :class="{ active: activeCategory === 'editor' }"
             @click="activeCategory = 'editor'"
           >
-            Editor
+            {{ t('settings.categoryEditor') }}
           </button>
           <button
             type="button"
@@ -131,63 +148,80 @@ function onAutosaveDelayChange(e: Event) {
             :class="{ active: activeCategory === 'files' }"
             @click="activeCategory = 'files'"
           >
-            Files
+            {{ t('settings.categoryFiles') }}
           </button>
         </nav>
 
         <div class="settings-content">
           <template v-if="activeCategory === 'general'">
             <section class="settings-group">
-              <h3 class="group-title">Appearance</h3>
+              <h3 class="group-title">{{ t('settings.groupAppearance') }}</h3>
               <div class="setting-row">
-                <label for="setting-theme" class="setting-label">Theme</label>
+                <label for="setting-theme" class="setting-label">{{ t('settings.theme') }}</label>
                 <select
                   id="setting-theme"
                   class="setting-select"
                   :value="settings.theme"
                   @change="onThemeChange"
                 >
-                  <option value="dark">Dark</option>
-                  <option value="light">Light</option>
+                  <option value="dark">{{ t('settings.themeDark') }}</option>
+                  <option value="light">{{ t('settings.themeLight') }}</option>
+                </select>
+              </div>
+              <div class="setting-row">
+                <label for="setting-worktree-label" class="setting-label">{{ t('settings.worktreeLabels') }}</label>
+                <select
+                  id="setting-worktree-label"
+                  class="setting-select"
+                  :value="settings.worktreeLabel"
+                  @change="onWorktreeLabelChange"
+                >
+                  <option value="title">{{ t('settings.worktreeLabelTitle') }}</option>
+                  <option value="filename">{{ t('settings.worktreeLabelFilename') }}</option>
                 </select>
               </div>
             </section>
 
             <section class="settings-group">
-              <h3 class="group-title">Language</h3>
+              <h3 class="group-title">{{ t('settings.groupLanguage') }}</h3>
               <div class="setting-row">
-                <label for="setting-language" class="setting-label">App language</label>
+                <label for="setting-language" class="setting-label">{{ t('settings.appLanguage') }}</label>
                 <select
                   id="setting-language"
                   class="setting-select"
-                  value="en"
-                  disabled
+                  :value="settings.language"
+                  @change="onLanguageChange"
                 >
-                  <option value="en">English</option>
+                  <option
+                    v-for="opt in LANGUAGE_OPTIONS"
+                    :key="opt.code"
+                    :value="opt.code"
+                  >
+                    {{ opt.label }}
+                  </option>
                 </select>
               </div>
-              <p class="setting-hint">More languages coming soon.</p>
             </section>
           </template>
 
           <template v-else-if="activeCategory === 'editor'">
             <section class="settings-group">
-              <h3 class="group-title">Editing</h3>
+              <h3 class="group-title">{{ t('settings.groupEditing') }}</h3>
               <div class="setting-row">
-                <label for="setting-default-mode" class="setting-label">Default editing mode</label>
+                <label for="setting-default-mode" class="setting-label">{{ t('settings.defaultMode') }}</label>
                 <select
                   id="setting-default-mode"
                   class="setting-select"
                   :value="settings.defaultMode"
                   @change="onDefaultModeChange"
                 >
-                  <option value="live">Live</option>
-                  <option value="source">Source</option>
+                  <option value="live">{{ t('topbar.modeLive') }}</option>
+                  <option value="source">{{ t('topbar.modeSource') }}</option>
                 </select>
               </div>
 
               <div class="setting-row">
-                <label for="setting-font-size" class="setting-label">Font size</label>
+                <label for="setting-font-size" class="setting-label">{{ t('settings.fontSize') }}</label>
                 <div class="number-field">
                   <input
                     id="setting-font-size"
@@ -203,7 +237,7 @@ function onAutosaveDelayChange(e: Event) {
               </div>
 
               <label class="setting-row toggle-row">
-                <span class="setting-label">Line wrapping</span>
+                <span class="setting-label">{{ t('settings.lineWrapping') }}</span>
                 <input
                   type="checkbox"
                   class="setting-checkbox"
@@ -213,7 +247,7 @@ function onAutosaveDelayChange(e: Event) {
               </label>
 
               <label class="setting-row toggle-row">
-                <span class="setting-label">Show line numbers in Source mode</span>
+                <span class="setting-label">{{ t('settings.showLineNumbers') }}</span>
                 <input
                   type="checkbox"
                   class="setting-checkbox"
@@ -226,12 +260,12 @@ function onAutosaveDelayChange(e: Event) {
 
           <template v-else-if="activeCategory === 'files'">
             <section class="settings-group">
-              <h3 class="group-title">Saving</h3>
+              <h3 class="group-title">{{ t('settings.groupSaving') }}</h3>
               <label class="setting-row toggle-row">
                 <div class="setting-label-stack">
-                  <span class="setting-label">Autosave</span>
+                  <span class="setting-label">{{ t('settings.autosave') }}</span>
                   <span class="setting-hint">
-                    Automatically save changes after you stop typing.
+                    {{ t('settings.autosaveHint') }}
                   </span>
                 </div>
                 <input
@@ -243,7 +277,7 @@ function onAutosaveDelayChange(e: Event) {
               </label>
 
               <div class="setting-row" :class="{ disabled: !settings.autosave }">
-                <label for="setting-autosave-delay" class="setting-label">Autosave delay</label>
+                <label for="setting-autosave-delay" class="setting-label">{{ t('settings.autosaveDelay') }}</label>
                 <div class="number-field">
                   <input
                     id="setting-autosave-delay"
@@ -266,7 +300,7 @@ function onAutosaveDelayChange(e: Event) {
 
       <footer class="settings-footer">
         <button type="button" class="secondary-btn" @click="emit('reset')">
-          Reset to defaults
+          {{ t('settings.resetDefaults') }}
         </button>
       </footer>
     </div>

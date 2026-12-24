@@ -17,6 +17,7 @@ declare module "@wailsio/runtime" {
             "app:close-response": main$0.CloseResponse;
             "app:discard-and-close": string;
             "workspace:changed": string;
+            "workspace:watcher-error": string;
         }
     }
 }

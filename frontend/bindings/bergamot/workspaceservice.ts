@@ -34,6 +34,13 @@ export function CloseStandaloneFile(filePath: string): $CancellablePromise<void>
 }
 
 /**
+ * CloseWatcher stops the active filesystem watcher, if any.
+ */
+export function CloseWatcher(): $CancellablePromise<void> {
+    return $Call.ByID(1608192420);
+}
+
+/**
  * CreateFile creates a new Markdown note inside dirPath (a workspace/folder path, relative path, or empty for first workspace root).
  */
 export function CreateFile(dirPath: string, name: string): $CancellablePromise<string> {
@@ -69,6 +76,13 @@ export function GetInitialNotes(): $CancellablePromise<string[] | null> {
 }
 
 /**
+ * GetLocale returns the currently active UI locale.
+ */
+export function GetLocale(): $CancellablePromise<string> {
+    return $Call.ByID(1300190606);
+}
+
+/**
  * GetOpenFiles returns all individually opened standalone files.
  */
 export function GetOpenFiles(): $CancellablePromise<$models.FileNode[] | null> {
@@ -87,6 +101,13 @@ export function GetTags(): $CancellablePromise<$models.TagCount[] | null> {
  */
 export function GetTree(): $CancellablePromise<$models.FileNode[] | null> {
     return $Call.ByID(411197732);
+}
+
+/**
+ * GetWatcherError returns the last filesystem watcher error, or an empty string if healthy.
+ */
+export function GetWatcherError(): $CancellablePromise<string> {
+    return $Call.ByID(2350703146);
 }
 
 /**
@@ -140,6 +161,14 @@ export function ReadFile(targetPath: string): $CancellablePromise<$models.NoteDo
 }
 
 /**
+ * RefreshWorkspace rebuilds filesystem watches, reindexes all workspaces and open files,
+ * and emits a workspace:changed event.
+ */
+export function RefreshWorkspace(): $CancellablePromise<void> {
+    return $Call.ByID(2406877528);
+}
+
+/**
  * RemoveWorkspace closes a workspace folder without deleting anything on disk.
  */
 export function RemoveWorkspace(dir: string): $CancellablePromise<void> {
@@ -186,6 +215,13 @@ export function SetApp(app: application$0.App | null): $CancellablePromise<void>
  */
 export function SetDiscarding(discarding: boolean): $CancellablePromise<void> {
     return $Call.ByID(525564638, discarding);
+}
+
+/**
+ * SetLocale sets the active UI locale ("en", "uk", or "pl") for native dialogs and messages.
+ */
+export function SetLocale(locale: string): $CancellablePromise<void> {
+    return $Call.ByID(728196754, locale);
 }
 
 /**

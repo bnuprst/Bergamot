@@ -9,13 +9,32 @@ import {
   type ExportDestination,
   type ExportFormat,
 } from '../exportOptions'
+import type { LanguageCode } from '../settings'
+import { translate, type MessageKey } from '../i18n'
 
 const props = defineProps<{
   open: boolean
   noteName: string
   exporting: boolean
+  language: LanguageCode
   error?: string
 }>()
+
+function t(key: MessageKey): string {
+  return translate(props.language, key)
+}
+
+function formatLabel(id: ExportFormat): string {
+  if (id === 'docx') return t('export.docxLabel')
+  if (id === 'pdf') return t('export.pdfLabel')
+  return t('export.odtLabel')
+}
+
+function formatDesc(id: ExportFormat): string {
+  if (id === 'docx') return t('export.docxDesc')
+  if (id === 'pdf') return t('export.pdfDesc')
+  return t('export.odtDesc')
+}
 
 const emit = defineEmits<{
   (e: 'close'): void
@@ -99,13 +118,13 @@ function onSubmit() {
     <form class="export-card" @submit.prevent="onSubmit">
       <header class="export-header">
         <div>
-          <h2 class="export-title">Export Note</h2>
+          <h2 class="export-title">{{ t('export.title') }}</h2>
           <p class="export-subtitle" :title="previewName">{{ previewName }}</p>
         </div>
         <button
           type="button"
           class="close-btn"
-          title="Close"
+          :title="t('export.closeTitle')"
           :disabled="exporting"
           @click="onCancel"
         >
@@ -114,8 +133,8 @@ function onSubmit() {
       </header>
 
       <fieldset class="export-section" :disabled="exporting">
-        <legend class="export-label">Format</legend>
-        <div class="format-list" role="radiogroup" aria-label="Export format">
+        <legend class="export-label">{{ t('export.format') }}</legend>
+        <div class="format-list" role="radiogroup" :aria-label="t('export.formatAria')">
           <label
             v-for="fmt in EXPORT_FORMATS"
             :key="fmt.id"
@@ -131,16 +150,16 @@ function onSubmit() {
             />
             <span class="format-badge">{{ fmt.extension }}</span>
             <span class="format-info">
-              <span class="format-name">{{ fmt.label }}</span>
-              <span class="format-desc">{{ fmt.description }}</span>
+              <span class="format-name">{{ formatLabel(fmt.id) }}</span>
+              <span class="format-desc">{{ formatDesc(fmt.id) }}</span>
             </span>
           </label>
         </div>
       </fieldset>
 
       <fieldset class="export-section" :disabled="exporting">
-        <legend class="export-label">Destination</legend>
-        <div class="dest-toggle" :class="{ single: isMobile }" role="radiogroup" aria-label="Export destination">
+        <legend class="export-label">{{ t('export.destination') }}</legend>
+        <div class="dest-toggle" :class="{ single: isMobile }" role="radiogroup" :aria-label="t('export.destinationAria')">
           <label v-if="!isMobile" class="dest-option" :class="{ selected: selectedDestination === 'dialog' }">
             <input
               v-model="selectedDestination"
@@ -149,7 +168,7 @@ function onSubmit() {
               value="dialog"
               class="sr-only"
             />
-            <span>Choose location…</span>
+            <span>{{ t('export.chooseLocation') }}</span>
           </label>
           <label class="dest-option" :class="{ selected: selectedDestination === 'current' }">
             <input
@@ -159,14 +178,14 @@ function onSubmit() {
               value="current"
               class="sr-only"
             />
-            <span>Current folder</span>
+            <span>{{ t('export.currentFolder') }}</span>
           </label>
         </div>
       </fieldset>
 
       <label class="checkbox-row">
         <input v-model="openAfter" type="checkbox" :disabled="exporting" />
-        <span>Open file after export</span>
+        <span>{{ t('export.openAfter') }}</span>
       </label>
 
       <div v-if="error" class="export-error" role="alert">
@@ -175,10 +194,10 @@ function onSubmit() {
 
       <footer class="export-actions">
         <button type="button" class="secondary-btn" :disabled="exporting" @click="onCancel">
-          Cancel
+          {{ t('modal.cancel') }}
         </button>
         <button type="submit" class="primary-btn" :disabled="exporting">
-          {{ exporting ? 'Exporting…' : 'Export' }}
+          {{ exporting ? t('export.exporting') : t('export.export') }}
         </button>
       </footer>
     </form>

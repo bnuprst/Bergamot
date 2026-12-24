@@ -33,3 +33,8 @@ export const AppDiscardAndClose = "app:discard-and-close";
  */
 export const WorkspaceChanged = "workspace:changed";
 
+/**
+ * Name of the custom event "workspace:watcher-error".
+ */
+export const WorkspaceWatcherError = "workspace:watcher-error";
+
